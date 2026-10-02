@@ -22,6 +22,7 @@ pub struct GeminiStreamer {
 	done: bool,
 	captured_data: StreamerCapturedData,
 	pending_events: VecDeque<InterStreamEvent>,
+	tool_call_counter: usize,
 }
 
 impl GeminiStreamer {
@@ -34,6 +35,7 @@ impl GeminiStreamer {
 			options: StreamerOptions::new(model_iden, options_set),
 			captured_data: Default::default(),
 			pending_events: VecDeque::new(),
+			tool_call_counter: 0,
 		}
 	}
 
@@ -101,14 +103,18 @@ impl futures::Stream for GeminiStreamer {
 					};
 
 					// -- Decode the chunk into the shared GeminiChatResponse shape
-					let gemini_response =
-						match GeminiAdapter::body_to_gemini_chat_response(&self.options.model_iden, json_block) {
-							Ok(r) => r,
-							Err(err) => {
-								tracing::error!("Gemini Adapter Stream Error: {}", err);
-								return Poll::Ready(Some(Err(err)));
-							}
-						};
+					let model_iden = self.options.model_iden.clone();
+					let gemini_response = match GeminiAdapter::body_to_gemini_chat_response_with_counter(
+						&model_iden,
+						json_block,
+						&mut self.tool_call_counter,
+					) {
+						Ok(r) => r,
+						Err(err) => {
+							tracing::error!("Gemini Adapter Stream Error: {}", err);
+							return Poll::Ready(Some(Err(err)));
+						}
+					};
 
 					let GeminiChatResponse {
 						content,
@@ -184,11 +190,17 @@ impl futures::Stream for GeminiStreamer {
 						self.pending_events.push_back(InterStreamEvent::Chunk(stream_text_content));
 					}
 
-					for tool_call in stream_tool_calls {
+					for mut tool_call in stream_tool_calls {
 						if self.options.capture_tool_calls {
-							match self.captured_data.tool_calls {
-								Some(ref mut tool_calls) => tool_calls.push(tool_call.clone()),
-								None => self.captured_data.tool_calls = Some(vec![tool_call.clone()]),
+							let calls = self.captured_data.tool_calls.get_or_insert_with(Vec::new);
+							if let Some(existing) = calls.iter_mut().find(|call| call.call_id == tool_call.call_id) {
+								// An argument snapshot need not repeat continuation metadata.
+								if tool_call.thought_signatures.is_none() {
+									tool_call.thought_signatures = existing.thought_signatures.clone();
+								}
+								*existing = tool_call.clone();
+							} else {
+								calls.push(tool_call.clone());
 							}
 						}
 						self.pending_events.push_back(InterStreamEvent::ToolCallChunk(tool_call));
@@ -225,5 +237,94 @@ impl futures::Stream for GeminiStreamer {
 			}
 		}
 		Poll::Pending
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::adapter::AdapterKind;
+	use crate::chat::ChatOptions;
+	use futures::StreamExt;
+	use serde_json::json;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	async fn stream_calls(provider_ids: bool, partial_update: bool) -> (Vec<ToolCall>, Vec<ToolCall>) {
+		let mut body = String::new();
+		for index in 0..37 {
+			let mut call = json!({"name":"lookup_person", "args":{"person":index}});
+			if provider_ids {
+				call["id"] = json!(format!("provider:{index}"));
+			}
+			body.push_str(&format!(
+				"data: {}\n\n",
+				json!({"candidates":[{"content":{"parts":[{"functionCall":call,"thoughtSignature":"signature"}]}}]})
+			));
+		}
+		if partial_update {
+			body.push_str(&format!("data: {}\n\n", json!({"candidates":[{"content":{"parts":[{"functionCall":{"id":"provider:0","name":"lookup_person","args":{"person":0,"complete":true}}}]}}]})));
+		}
+		body.push_str("data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n");
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move {
+			let (mut socket, _) = listener.accept().await.unwrap();
+			let mut request = vec![0; 4096];
+			socket.read(&mut request).await.unwrap();
+			socket
+				.write_all(
+					format!(
+						"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						body.len(),
+						body
+					)
+					.as_bytes(),
+				)
+				.await
+				.unwrap();
+		});
+		let options = ChatOptions::default().with_capture_tool_calls(true);
+		let mut stream = GeminiStreamer::new(
+			EventSourceStream::new(reqwest::Client::new().get(format!("http://{addr}/"))),
+			ModelIden::new(AdapterKind::Gemini, "gemini-test"),
+			ChatOptionsSet::default().with_chat_options(Some(&options)),
+		);
+		let mut chunks = Vec::new();
+		let mut captured = Vec::new();
+		while let Some(event) = stream.next().await {
+			match event.unwrap() {
+				InterStreamEvent::ToolCallChunk(call) => chunks.push(call),
+				InterStreamEvent::End(end) => captured = end.captured_tool_calls.unwrap(),
+				_ => {}
+			}
+		}
+		server.await.unwrap();
+		(chunks, captured)
+	}
+
+	#[tokio::test]
+	async fn gemini_missing_ids_remain_distinct_across_stream_frames() {
+		let (chunks, captured) = stream_calls(false, false).await;
+		assert_eq!(chunks.len(), 37);
+		assert_eq!(captured.len(), 37);
+		for (index, (chunk, call)) in chunks.iter().zip(&captured).enumerate() {
+			assert_eq!(call.call_id, format!("call#lookup_person#{index}"));
+			assert_eq!(chunk.call_id, call.call_id);
+			assert_eq!(call.fn_arguments["person"], index);
+		}
+	}
+
+	#[tokio::test]
+	async fn gemini_provider_ids_and_updated_call_keep_one_captured_entry() {
+		let (chunks, captured) = stream_calls(true, true).await;
+		assert_eq!(chunks.len(), 38);
+		assert_eq!(captured.len(), 37);
+		for (index, call) in captured.iter().enumerate() {
+			assert_eq!(call.call_id, format!("provider:{index}"));
+		}
+		assert_eq!(chunks[0].call_id, chunks[37].call_id);
+		assert_eq!(captured[0].thought_signatures, Some(vec!["signature".to_string()]));
+		assert_eq!(chunks[37].thought_signatures, captured[0].thought_signatures);
+		assert_eq!(captured[0].fn_arguments, json!({"person":0,"complete":true}));
 	}
 }
