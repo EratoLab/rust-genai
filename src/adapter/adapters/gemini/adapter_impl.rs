@@ -290,7 +290,15 @@ impl Adapter for GeminiAdapter {
 impl GeminiAdapter {
 	pub(in crate::adapter) fn body_to_gemini_chat_response(
 		model_iden: &ModelIden,
+		body: Value,
+	) -> Result<GeminiChatResponse> {
+		Self::body_to_gemini_chat_response_with_counter(model_iden, body, &mut 0)
+	}
+
+	pub(super) fn body_to_gemini_chat_response_with_counter(
+		model_iden: &ModelIden,
 		mut body: Value,
+		tool_call_counter: &mut usize,
 	) -> Result<GeminiChatResponse> {
 		// If the body has an `error` property, then it is assumed to be an error.
 		if body.get("error").is_some() {
@@ -337,17 +345,19 @@ impl GeminiAdapter {
 			}
 		};
 
-		let mut tool_call_counter: usize = 0;
 		for mut part in parts {
 			let thought_signature = take_string(&mut part, "thoughtSignature");
 			let is_thought = take_bool(&mut part, "thought");
 
 			let data = if let Ok(fc) = part.x_take::<Value>("functionCall") {
 				let fn_name: String = fc.x_get("name").unwrap_or_default();
-				// Gemini omits call_id; synthesize a unique one to avoid
-				// collisions when the same tool is called multiple times.
-				let call_id: String = fc.x_get("id").unwrap_or(format!("call#{}#{}", fn_name, tool_call_counter));
-				tool_call_counter += 1;
+				// The streamer owns this counter across frames. Never rewrite provider IDs.
+				let call_id: String = fc
+					.x_get::<String>("id")
+					.ok()
+					.filter(|id| !id.is_empty())
+					.unwrap_or_else(|| format!("call#{}#{}", fn_name, tool_call_counter));
+				*tool_call_counter += 1;
 				GeminiPartData::ToolCall(ToolCall {
 					call_id,
 					fn_name,
@@ -654,6 +664,7 @@ impl GeminiAdapter {
 							ContentPart::ToolCall(tool_call) => {
 								parts_values.push(json!({
 									"functionCall": {
+										"id": tool_call.call_id,
 										"name": tool_call.fn_name,
 										"args": tool_call.fn_arguments,
 									}
@@ -663,6 +674,7 @@ impl GeminiAdapter {
 								let fn_name = gemini_function_response_name(&tool_response);
 								parts_values.push(json!({
 									"functionResponse": {
+										"id": tool_response.call_id,
 										"name": &fn_name,
 										"response": {
 											"name": &fn_name,
@@ -699,6 +711,7 @@ impl GeminiAdapter {
 							ContentPart::ToolCall(tool_call) => {
 								parts_values.push(json!({
 									"functionCall": {
+										"id": tool_call.call_id,
 										"name": tool_call.fn_name,
 										"args": tool_call.fn_arguments,
 									}
@@ -708,6 +721,7 @@ impl GeminiAdapter {
 								let fn_name = gemini_function_response_name(&tool_response);
 								parts_values.push(json!({
 									"functionResponse": {
+										"id": tool_response.call_id,
 										"name": &fn_name,
 										"response": {
 											"name": &fn_name,
@@ -891,7 +905,7 @@ struct GeminiModelPart {
 #[serde(rename_all = "camelCase")]
 enum GeminiModelPartData {
 	Text(String),
-	FunctionCall { name: String, args: Value },
+	FunctionCall { id: String, name: String, args: Value },
 }
 
 impl GeminiModelPart {
@@ -928,6 +942,7 @@ impl GeminiModelPart {
 						});
 					parts.push(Self {
 						data: GeminiModelPartData::FunctionCall {
+							id: call.call_id,
 							name: call.fn_name,
 							args: call.fn_arguments,
 						},
@@ -1254,6 +1269,39 @@ mod tests {
 		assert_eq!(
 			payload["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"],
 			json!(["get_weather"])
+		);
+	}
+
+	#[test]
+	fn provider_call_id_survives_parse_and_replay() {
+		let model = ModelIden::new(AdapterKind::Gemini, "gemini-3-flash");
+		let response = GeminiAdapter::body_to_gemini_chat_response(
+			&model,
+			json!({
+				"candidates": [{"content": {"parts": [{"functionCall": {
+					"id": "provider:original-id", "name": "lookup_person", "args": {"person": 1}
+				}}]}}]
+			}),
+		)
+		.unwrap();
+		let GeminiPartData::ToolCall(call) = response.content.into_iter().next().unwrap().data else {
+			panic!("expected call")
+		};
+		assert_eq!(call.call_id, "provider:original-id");
+		let result = ToolResponse::from_tool_call(&call, "found");
+		let request = ChatRequest::new(vec![ChatMessage::from(vec![call]), ChatMessage::from(result)]);
+		let parts = GeminiAdapter::into_gemini_request_parts(&model, request).unwrap();
+		assert_eq!(
+			parts.contents[0]["parts"][0]["functionCall"]["id"],
+			"provider:original-id"
+		);
+		assert_eq!(
+			parts.contents[1]["parts"][0]["functionResponse"]["id"],
+			"provider:original-id"
+		);
+		assert_eq!(
+			parts.contents[1]["parts"][0]["functionResponse"]["name"],
+			"lookup_person"
 		);
 	}
 
