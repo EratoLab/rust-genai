@@ -25,15 +25,15 @@ use genai::chat::ImageRequest;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::default();
-    
+    let client = Client::new()?;
+
     let image_req = ImageRequest::from_prompt("A serene landscape with mountains")
         .with_size("1024x1024")
         .with_quality("standard")
         .with_style("vivid");
-    
+
     let image_res = client.exec_image_generation("dall-e-3", image_req, None).await?;
-    
+
     println!("Generated {} image(s)", image_res.images.len());
     Ok(())
 }
@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### ImageResponse
 
 The response contains:
-- `images`: Vector of `ContentPart::Image` containing the generated images
+- `images`: Vector of `ContentPart::Binary` containing the generated images
 - `model_iden`: The model identifier used for generation
 - `usage`: Optional usage statistics
 - `captured_raw_body`: Optional raw response body (if capture is enabled)
@@ -59,14 +59,16 @@ The response contains:
 ### Accessing Generated Images
 
 ```rust
+use genai::chat::{Binary, BinarySource, ContentPart};
+
 for image in image_res.images.iter() {
     match image {
-        ContentPart::Image { content_type, source } => {
+        ContentPart::Binary(Binary { content_type, source, .. }) => {
             match source {
-                ImageSource::Url(url) => {
+                BinarySource::Url(url) => {
                     println!("Image URL: {}", url);
                 }
-                ImageSource::Base64(data) => {
+                BinarySource::Base64(data) => {
                     println!("Base64 data length: {}", data.len());
                 }
             }
@@ -86,7 +88,7 @@ use genai::resolver::{AuthData, Endpoint};
 
 let client = Client::builder()
     .with_auth_resolver(/* your Azure auth config */)
-    .build();
+    .build()?;
 
 // Use with Azure endpoint
 let image_res = client.exec_image_generation("dall-e-3", image_req, None).await?;
@@ -155,4 +157,3 @@ cargo run --example c11-image-generation
 - `src/error.rs`: ServiceTypeNotSupported error variant
 - `src/chat/mod.rs`: Export new types
 - All adapter implementations: Error handling for unsupported service type
-

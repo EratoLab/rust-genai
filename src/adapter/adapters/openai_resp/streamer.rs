@@ -1,12 +1,12 @@
-use crate::adapter::adapters::support::{StreamerCapturedData, StreamerOptions};
+use super::RespResponse;
+use crate::adapter::adapters::support::{StreamerCapturedData, StreamerOptions, new_frame_tap};
 use crate::adapter::inter_stream::{InterStreamEnd, InterStreamEvent};
-use crate::adapter::openai_resp::resp_types::RespResponse;
 use crate::chat::{ChatOptionsSet, ReasoningItem, ReasoningSummaryText, StopReason, ToolCall};
 use crate::webc::{Event, EventSourceStream};
 use crate::{Error, ModelIden, Result};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use value_ext::JsonValueExt;
@@ -80,6 +80,7 @@ pub struct OpenAIRespStreamer {
 	captured_data: StreamerCapturedData,
 
 	in_progress_tool_calls: BTreeMap<usize, ToolCall>,
+	custom_tool_call_indexes: BTreeSet<usize>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -94,9 +95,18 @@ enum RespStreamEvent {
 	#[serde(rename = "response.output_item.added")]
 	OutputItemAdded { output_index: usize, item: Value },
 
+	#[serde(rename = "response.output_item.done")]
+	OutputItemDone {
+		#[serde(default)]
+		output_index: usize,
+		item: Value,
+	},
+
 	#[serde(rename = "response.content_part.added")]
 	ContentPartAdded {
+		#[serde(default)]
 		_output_index: usize,
+		#[serde(default)]
 		_content_index: usize,
 		#[serde(default)]
 		_part: Value,
@@ -146,6 +156,13 @@ enum RespStreamEvent {
 		delta: String,
 	},
 
+	#[serde(rename = "response.custom_tool_call_input.delta")]
+	CustomToolCallInputDelta {
+		#[serde(default)]
+		output_index: usize,
+		delta: String,
+	},
+
 	#[serde(rename = "response.completed")]
 	ResponseCompleted { response: RespResponse },
 
@@ -155,19 +172,30 @@ enum RespStreamEvent {
 	#[serde(rename = "response.incomplete")]
 	ResponseIncomplete { response: RespResponse },
 
+	#[serde(rename = "error")]
+	Error,
+
 	#[serde(other)]
 	Unknown,
 }
 
 impl OpenAIRespStreamer {
 	pub fn new(inner: EventSourceStream, model_iden: ModelIden, options_set: ChatOptionsSet<'_, '_>) -> Self {
+		let frame_tap = new_frame_tap(&model_iden, &options_set);
+
 		Self {
-			inner,
+			inner: inner.with_frame_tap(frame_tap),
 			done: false,
 			options: StreamerOptions::new(model_iden, options_set),
 			captured_data: Default::default(),
 			in_progress_tool_calls: BTreeMap::new(),
+			custom_tool_call_indexes: BTreeSet::new(),
 		}
+	}
+
+	/// Clones the frame tap (if any), so `ChatStream` can fire the terminal sink hooks.
+	pub fn frame_tap(&self) -> Option<crate::webc::FrameTap> {
+		self.inner.frame_tap()
 	}
 }
 
@@ -202,9 +230,13 @@ impl futures::Stream for OpenAIRespStreamer {
 						}
 
 						RespStreamEvent::OutputItemAdded { output_index, item } => {
-							if item.x_get_str("type").ok() == Some("function_call") {
+							let item_type = item.x_get_str("type").ok();
+							if matches!(item_type, Some("function_call" | "custom_tool_call")) {
 								let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
 								let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
+								if item_type == Some("custom_tool_call") {
+									self.custom_tool_call_indexes.insert(output_index);
+								}
 
 								let tool_call = ToolCall {
 									call_id,
@@ -214,6 +246,41 @@ impl futures::Stream for OpenAIRespStreamer {
 								};
 
 								self.in_progress_tool_calls.insert(output_index, tool_call);
+							}
+							continue;
+						}
+
+						RespStreamEvent::OutputItemDone { output_index, item } => {
+							// Capture native reasoning even when response.completed omits output.
+							if (self.options.capture_reasoning_content
+								|| self.options.capture_encrypted_reasoning_content)
+								&& let Some(mut reasoning) = reasoning_item_from_value(&item)
+							{
+								if !self.options.capture_encrypted_reasoning_content {
+									reasoning.encrypted_content = None;
+								}
+								if let Some(blob) = &reasoning.encrypted_content {
+									self.captured_data
+										.thought_signatures
+										.get_or_insert_with(Vec::new)
+										.push(blob.clone());
+								}
+								self.captured_data.reasoning_items.get_or_insert_with(Vec::new).push(reasoning);
+							}
+							if item.x_get_str("type").ok() == Some("custom_tool_call") {
+								let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
+								let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
+								let input = item.x_get_str("input").unwrap_or_default().to_string();
+								self.custom_tool_call_indexes.insert(output_index);
+								self.in_progress_tool_calls.insert(
+									output_index,
+									ToolCall {
+										call_id,
+										fn_name,
+										fn_arguments: Value::String(input),
+										thought_signatures: None,
+									},
+								);
 							}
 							continue;
 						}
@@ -266,6 +333,16 @@ impl futures::Stream for OpenAIRespStreamer {
 							continue;
 						}
 
+						RespStreamEvent::CustomToolCallInputDelta { output_index, delta } => {
+							if let Some(tool_call) = self.in_progress_tool_calls.get_mut(&output_index) {
+								if let Some(input) = tool_call.fn_arguments.as_str() {
+									tool_call.fn_arguments = Value::String(format!("{input}{delta}"));
+								}
+								return Poll::Ready(Some(Ok(InterStreamEvent::ToolCallChunk(tool_call.clone()))));
+							}
+							continue;
+						}
+
 						RespStreamEvent::ResponseCompleted { response } => {
 							self.done = true;
 							self.captured_data.stop_reason = Some(response.status.clone());
@@ -275,14 +352,47 @@ impl futures::Stream for OpenAIRespStreamer {
 							}
 
 							let mut tool_calls = Vec::new();
-							for (_, mut tc) in std::mem::take(&mut self.in_progress_tool_calls) {
+							for (index, mut tc) in std::mem::take(&mut self.in_progress_tool_calls) {
 								// Parse arguments if they are strings
-								if let Some(args_str) = tc.fn_arguments.as_str()
+								if !self.custom_tool_call_indexes.contains(&index)
+									&& let Some(args_str) = tc.fn_arguments.as_str()
 									&& let Ok(args_val) = serde_json::from_str(args_str)
 								{
 									tc.fn_arguments = args_val;
 								}
 								tool_calls.push(tc);
+							}
+
+							// Fallback: if no tool calls were captured incrementally
+							// (e.g., the server sent only response.completed without
+							// preceding OutputItemAdded / FunctionCallArgumentsDelta
+							// events), extract them from the response.output payload.
+							if tool_calls.is_empty() {
+								for item in &response.output {
+									let item_type = item.x_get_str("type").ok();
+									if matches!(item_type, Some("function_call" | "custom_tool_call")) {
+										let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
+										let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
+										let args_str = if item_type == Some("custom_tool_call") {
+											item.x_get_str("input").unwrap_or_default()
+										} else {
+											item.x_get_str("arguments").unwrap_or_default()
+										};
+										let fn_arguments = if item_type == Some("custom_tool_call") {
+											Value::String(args_str.to_string())
+										} else {
+											serde_json::from_str(args_str)
+												.unwrap_or_else(|_| Value::String(args_str.to_string()))
+										};
+
+										tool_calls.push(ToolCall {
+											call_id,
+											fn_name,
+											fn_arguments,
+											thought_signatures: None,
+										});
+									}
+								}
 							}
 
 							if self.options.capture_tool_calls && !tool_calls.is_empty() {
@@ -322,6 +432,7 @@ impl futures::Stream for OpenAIRespStreamer {
 								captured_reasoning_items: self.captured_data.reasoning_items.take(),
 								captured_tool_calls: self.captured_data.tool_calls.take(),
 								captured_thought_signatures: self.captured_data.thought_signatures.take(),
+								captured_thought_blocks: None,
 								captured_response_id: Some(response.id),
 							};
 
@@ -356,10 +467,26 @@ impl futures::Stream for OpenAIRespStreamer {
 								captured_reasoning_items: self.captured_data.reasoning_items.take(),
 								captured_tool_calls: self.captured_data.tool_calls.take(),
 								captured_thought_signatures: None,
+								captured_thought_blocks: None,
 								captured_response_id: Some(resp_id),
 							};
 
 							return Poll::Ready(Some(Ok(InterStreamEvent::End(inter_stream_end))));
+						}
+
+						RespStreamEvent::Error => {
+							self.done = true;
+							// Unlike response.failed, this event carries the error fields
+							// directly. Preserve the whole payload for callers.
+							let body =
+								serde_json::from_str(&message.data).map_err(|serde_error| Error::StreamParse {
+									model_iden: self.options.model_iden.clone(),
+									serde_error,
+								})?;
+							return Poll::Ready(Some(Err(Error::ChatResponse {
+								model_iden: self.options.model_iden.clone(),
+								body,
+							})));
 						}
 
 						RespStreamEvent::Unknown => {
@@ -386,6 +513,7 @@ impl futures::Stream for OpenAIRespStreamer {
 							captured_reasoning_items: None,
 							captured_tool_calls: self.captured_data.tool_calls.take(),
 							captured_thought_signatures: None,
+							captured_thought_blocks: None,
 							captured_response_id: None,
 						};
 						return Poll::Ready(Some(Ok(InterStreamEvent::End(inter_stream_end))));
@@ -396,5 +524,33 @@ impl futures::Stream for OpenAIRespStreamer {
 		}
 
 		Poll::Pending
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	type Result<T> = core::result::Result<T, Box<dyn std::error::Error>>; // For tests.
+
+	use super::*;
+
+	#[test]
+	fn recognizes_custom_tool_input_delta_events() -> Result<()> {
+		// -- Setup & Fixtures
+		let json_val = serde_json::json!({
+			"type": "response.custom_tool_call_input.delta",
+			"output_index": 3,
+			"delta": "*** Begin Patch\n",
+		});
+
+		// -- Exec
+		let event: RespStreamEvent = serde_json::from_value(json_val)?;
+
+		// -- Check
+		assert!(matches!(
+			event,
+			RespStreamEvent::CustomToolCallInputDelta { output_index: 3, delta }
+				if delta == "*** Begin Patch\n"
+		));
+		Ok(())
 	}
 }

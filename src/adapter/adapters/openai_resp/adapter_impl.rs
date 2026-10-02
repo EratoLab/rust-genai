@@ -1,21 +1,40 @@
+use super::{OpenAIRespStreamer, RespResponse};
+use crate::adapter::adapters::openai::OpenAIAdapter;
+use crate::adapter::adapters::openai::cache_policy::{
+	OpenAiPromptCachePolicy, OpenAiProtocol, openai_prompt_cache_policy, requires_explicit_cache,
+	supports_openai_responses_prompt_cache_options,
+};
+use crate::adapter::adapters::openai::schema::{
+	OpenAiResponseFormatPlan, response_format_plan, tool_parameters_schema,
+};
 use crate::adapter::adapters::support::get_api_key;
-use crate::adapter::openai::OpenAIAdapter;
-use crate::adapter::openai_resp::OpenAIRespStreamer;
-use crate::adapter::openai_resp::resp_types::RespResponse;
 use crate::adapter::{Adapter, AdapterDispatcher, AdapterKind, ServiceType, WebRequestData};
 use crate::chat::{
-	CacheControl, ChatOptionsSet, ChatRequest, ChatResponse, ChatResponseFormat, ChatRole, ChatStream,
-	ChatStreamResponse, ContentPart, MessageContent, ReasoningEffort, StopReason, Tool, ToolConfig, ToolName, Usage,
+	CacheControl, ChatOptionsSet, ChatRequest, ChatResponse, ChatRole, ChatStream, ChatStreamResponse, ContentPart,
+	MessageContent, ReasoningEffort, StopReason, Tool, ToolChoice, ToolConfig, ToolName, Usage,
 };
 use crate::resolver::{AuthData, Endpoint};
-use crate::webc::{EventSourceStream, WebResponse};
+use crate::webc::{EventSourceStream, WebClient, WebResponse};
 use crate::{Error, Headers, Result};
 use crate::{ModelIden, ServiceTarget};
 use reqwest::RequestBuilder;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use value_ext::JsonValueExt;
 
 pub struct OpenAIRespAdapter;
+
+fn openai_resp_tool_choice(tool_choice: Option<&ToolChoice>) -> Option<Value> {
+	match tool_choice? {
+		ToolChoice::Auto => Some(json!("auto")),
+		ToolChoice::None => Some(json!("none")),
+		ToolChoice::Required => Some(json!("required")),
+		ToolChoice::Tool { name } => Some(json!({
+			"type": "function",
+			"name": name
+		})),
+	}
+}
 
 impl OpenAIRespAdapter {
 	pub const API_KEY_DEFAULT_ENV_NAME: &str = "OPENAI_API_KEY";
@@ -24,22 +43,27 @@ impl OpenAIRespAdapter {
 impl Adapter for OpenAIRespAdapter {
 	const DEFAULT_API_KEY_ENV_NAME: Option<&'static str> = Some(Self::API_KEY_DEFAULT_ENV_NAME);
 
-	fn default_auth() -> AuthData {
+	fn default_auth(_kind: AdapterKind) -> AuthData {
 		match Self::DEFAULT_API_KEY_ENV_NAME {
 			Some(env_name) => AuthData::from_env(env_name),
 			None => AuthData::None,
 		}
 	}
 
-	fn default_endpoint() -> Endpoint {
+	fn default_endpoint(_kind: AdapterKind) -> Endpoint {
 		const BASE_URL: &str = "https://api.openai.com/v1/";
 		Endpoint::from_static(BASE_URL)
 	}
 
 	/// Note: Currently returns the common models (see above)
-	async fn all_model_names(kind: AdapterKind, endpoint: Endpoint, auth: AuthData) -> Result<Vec<String>> {
+	async fn all_model_names(
+		kind: AdapterKind,
+		endpoint: Endpoint,
+		auth: AuthData,
+		web_client: &WebClient,
+	) -> Result<Vec<String>> {
 		//
-		OpenAIAdapter::list_model_names_for_end_target(kind, endpoint, auth).await
+		OpenAIAdapter::list_model_names_for_end_target(kind, endpoint, auth, web_client).await
 	}
 
 	fn get_service_url(model: &ModelIden, service_type: ServiceType, endpoint: Endpoint) -> Result<String> {
@@ -64,6 +88,13 @@ impl Adapter for OpenAIRespAdapter {
 		let ServiceTarget { model, auth, endpoint } = target;
 		let (_, model_name) = model.model_name.namespace_and_name();
 		let adapter_kind = model.adapter_kind;
+		let protocol = OpenAiProtocol::Responses;
+		let prompt_cache_policy = if supports_openai_responses_prompt_cache_options(&endpoint) {
+			openai_prompt_cache_policy(adapter_kind, model_name, &chat_req, &chat_options, protocol)
+		} else {
+			None
+		};
+		let response_format_plan = response_format_plan(&chat_options);
 
 		// -- api_key
 		let api_key = get_api_key(auth, &model)?;
@@ -109,7 +140,7 @@ impl Adapter for OpenAIRespAdapter {
 		let OpenAIRespRequestParts {
 			input_items: messages,
 			tools,
-		} = Self::into_openai_request_parts(&model, chat_req)?;
+		} = Self::into_openai_request_parts(&model, chat_req, prompt_cache_policy.as_ref())?;
 
 		// Store: always opt-in. If not explicitly set, default is false.
 		// Privacy first: we never implicitly set store=true, even when previous_response_id is set.
@@ -125,9 +156,16 @@ impl Adapter for OpenAIRespAdapter {
 		let mut payload = json!({
 			"store": store,
 			"model": model_name,
-			"input": messages,
 			"stream": stream,
 		});
+
+		if let Some(policy) = prompt_cache_policy.as_ref() {
+			let mut prompt_cache_options = json!({"mode": "explicit"});
+			if let Some(ttl) = policy.ttl {
+				prompt_cache_options.x_insert("ttl", ttl)?;
+			}
+			payload.x_insert("prompt_cache_options", prompt_cache_options)?;
+		}
 
 		// -- System prompt as instructions
 		if let Some(instructions) = &instructions {
@@ -154,7 +192,10 @@ impl Adapter for OpenAIRespAdapter {
 		// `summary=detailed` opt-in, and every response came back with
 		// empty `reasoning_content`.
 		let capture_reasoning = chat_options.capture_reasoning_content() == Some(true);
-		let effort_keyword = reasoning_effort.and_then(|e| e.as_keyword());
+		let effort_keyword = reasoning_effort.and_then(|effort| match effort {
+			ReasoningEffort::Zero => Some("none"),
+			_ => effort.as_keyword(),
+		});
 
 		if effort_keyword.is_some() || capture_reasoning {
 			let mut reasoning_obj = json!({});
@@ -176,28 +217,27 @@ impl Adapter for OpenAIRespAdapter {
 			payload.x_insert("include", json!(["reasoning.encrypted_content"]))?;
 		}
 
-		// -- Tools
+		// -- Tools (before messages)
 		if let Some(tools) = tools {
 			payload.x_insert("/tools", tools)?;
 		}
+		if let Some(tool_choice) = openai_resp_tool_choice(chat_options.tool_choice()) {
+			payload.x_insert("tool_choice", tool_choice)?;
+		}
+
+		// -- Messages (after tools)
+		payload.x_insert("input", messages)?;
 
 		// -- Compute response format
-		let response_format = if let Some(response_format) = chat_options.response_format() {
-			match response_format {
-				ChatResponseFormat::JsonMode => Some(json!({"type": "json_object"})),
-				ChatResponseFormat::JsonSpec(st_json) => {
-					// Flatten for OpenAI Responses
-					Some(json!({
-						"type": "json_schema",
-						"name": st_json.name.clone(),
-						"strict": true,
-						// TODO: add description
-						"schema": st_json.schema_with_additional_properties_false(),
-					}))
-				}
-			}
-		} else {
-			None
+		let response_format = match response_format_plan {
+			OpenAiResponseFormatPlan::None => None,
+			OpenAiResponseFormatPlan::JsonMode => Some(json!({"type": "json_object"})),
+			OpenAiResponseFormatPlan::JsonSchema { name, schema } => Some(json!({
+				"type": "json_schema",
+				"name": name,
+				"strict": true,
+				"schema": schema,
+			})),
 		};
 
 		// -- Get verbosity
@@ -238,7 +278,9 @@ impl Adapter for OpenAIRespAdapter {
 		if let Some(prompt_cache_key) = chat_options.prompt_cache_key() {
 			payload.x_insert("prompt_cache_key", prompt_cache_key)?;
 		}
-		if let Some(cache_control) = chat_options.cache_control() {
+		if !requires_explicit_cache(model_name)
+			&& let Some(cache_control) = chat_options.cache_control()
+		{
 			let prompt_cache_retention = match cache_control {
 				CacheControl::Memory | CacheControl::Ephemeral => Some("in_memory"),
 				CacheControl::Ephemeral24h => Some("24h"),
@@ -249,6 +291,11 @@ impl Adapter for OpenAIRespAdapter {
 			}
 		}
 
+		// -- Provider-specific payload extension
+		// Merged last so callers can intentionally override previously set fields.
+		if let Some(extra_body) = chat_options.extra_body() {
+			payload.x_merge(extra_body.clone())?;
+		}
 		Ok(WebRequestData { url, headers, payload })
 	}
 
@@ -298,7 +345,8 @@ impl Adapter for OpenAIRespAdapter {
 	) -> Result<ChatStreamResponse> {
 		let event_source = EventSourceStream::new(reqwest_builder);
 		let openai_stream = OpenAIRespStreamer::new(event_source, model_iden.clone(), options_sets);
-		let chat_stream = ChatStream::from_inter_stream(openai_stream);
+		let frame_tap = openai_stream.frame_tap();
+		let chat_stream = ChatStream::from_inter_stream(openai_stream).with_frame_tap(frame_tap);
 
 		Ok(ChatStreamResponse {
 			model_iden,
@@ -369,8 +417,21 @@ impl OpenAIRespAdapter {
 	/// - `genai::ChatRequest.system`, if present, is added as the first message with role 'system'.
 	/// - All messages get added with the corresponding roles (tools are not supported for now)
 	///
-	fn into_openai_request_parts(_model_iden: &ModelIden, chat_req: ChatRequest) -> Result<OpenAIRespRequestParts> {
+	fn into_openai_request_parts(
+		model_iden: &ModelIden,
+		chat_req: ChatRequest,
+		cache_policy: Option<&OpenAiPromptCachePolicy>,
+	) -> Result<OpenAIRespRequestParts> {
 		let mut input_items: Vec<Value> = Vec::new();
+		let custom_tool_names = chat_req
+			.tools
+			.as_ref()
+			.into_iter()
+			.flatten()
+			.filter(|tool| tool.custom_format.is_some())
+			.map(|tool| tool.name.as_str().to_string())
+			.collect::<BTreeSet<_>>();
+		let mut custom_call_ids = BTreeSet::new();
 
 		// -- Process the system
 		if let Some(system_msg) = chat_req.system {
@@ -381,12 +442,25 @@ impl OpenAIRespAdapter {
 
 		// -- Process the messages
 		for msg in chat_req.messages {
+			let cache_controlled = cache_policy.is_some()
+				&& msg
+					.options
+					.as_ref()
+					.and_then(|options| options.cache_control.as_ref())
+					.is_some();
+
 			// Note: Will handle more types later
 			match msg.role {
 				// For now, system and tool messages go to the system
 				ChatRole::System => {
 					if let Some(content) = msg.content.into_joined_texts() {
-						input_items.push(Self::message_input_item("system", content))
+						if cache_controlled {
+							let mut values = vec![json!({"type": "input_text", "text": content})];
+							apply_resp_cache_breakpoint(model_iden, &mut values, "message")?;
+							input_items.push(Self::message_input_item("system", values));
+						} else {
+							input_items.push(Self::message_input_item("system", content))
+						}
 					}
 					// TODO: Probably need to warn if it is a ToolCalls type of content
 				}
@@ -394,7 +468,7 @@ impl OpenAIRespAdapter {
 				// User - For now support Text and Binary
 				ChatRole::User => {
 					// -- If we have only text, then, we jjust returned the joined_texts
-					if msg.content.is_text_only() {
+					if msg.content.is_text_only() && !cache_controlled {
 						// NOTE: for now, if no content, just return empty string (respect current logic)
 						let content = json!(msg.content.joined_texts().unwrap_or_else(String::new));
 						input_items.push(Self::message_input_item("user", content));
@@ -462,6 +536,9 @@ impl OpenAIRespAdapter {
 								ContentPart::Custom(_) => {}
 							}
 						}
+						if cache_controlled {
+							apply_resp_cache_breakpoint(model_iden, &mut values, "message")?;
+						}
 						input_items.push(Self::message_input_item("user", values));
 					}
 				}
@@ -471,6 +548,32 @@ impl OpenAIRespAdapter {
 					// Here we make sure if multiple text content part, we keep them in the same assistant message
 					// In the new OpenAI Responses API, the tool call are just items out of assistant message
 					let mut item_message_content: Vec<Value> = Vec::new();
+
+					// Deduplicate legacy signatures against native reasoning items and tool-call mirrors.
+					let mut replayed_blobs = msg
+						.content
+						.iter()
+						.filter_map(|part| {
+							if let ContentPart::ReasoningItem(item) = part {
+								item.encrypted_content.clone()
+							} else {
+								None
+							}
+						})
+						.collect::<std::collections::HashSet<_>>();
+					for part in msg.content.iter() {
+						let blobs = match part {
+							ContentPart::ThoughtSignature(blob) => vec![blob],
+							ContentPart::ToolCall(call) => call.thought_signatures.iter().flatten().collect(),
+							_ => Vec::new(),
+						};
+						for blob in blobs {
+							if replayed_blobs.insert(blob.clone()) {
+								input_items
+									.push(json!({"type": "reasoning", "encrypted_content": blob, "summary": []}));
+							}
+						}
+					}
 
 					for part in msg.content {
 						match part {
@@ -486,37 +589,44 @@ impl OpenAIRespAdapter {
 									input_items.push(Self::message_input_item("assistant", item_message_content));
 									item_message_content = Vec::new();
 								}
-								// NOTE: Flatten for OpenAI Responsess API
-								input_items.push(json!({
-									"type": "function_call",
-									"call_id": tool_call.call_id,
-									"name": tool_call.fn_name,
-									"arguments": tool_call.fn_arguments.to_string(),
-								}))
+								if custom_tool_names.contains(&tool_call.fn_name) {
+									let input = tool_call
+										.fn_arguments
+										.as_str()
+										.map_or_else(|| tool_call.fn_arguments.to_string(), str::to_string);
+									custom_call_ids.insert(tool_call.call_id.clone());
+									input_items.push(json!({
+										"type": "custom_tool_call",
+										"call_id": tool_call.call_id,
+										"name": tool_call.fn_name,
+										"input": input,
+									}));
+								} else {
+									// NOTE: Flatten for OpenAI Responses API.
+									input_items.push(json!({
+										"type": "function_call",
+										"call_id": tool_call.call_id,
+										"name": tool_call.fn_name,
+										"arguments": tool_call.fn_arguments.to_string(),
+									}));
+								}
 							}
 
 							// TODO: Probably need towarn on this one (probably need to add binary here)
 							ContentPart::Binary(_) => {}
 							ContentPart::ToolResponse(_) => {}
-							ContentPart::ThoughtSignature(encrypted_content) => {
+							// Legacy signatures are emitted in the pre-pass above.
+							ContentPart::ThoughtSignature(_) => {}
+							ContentPart::ReasoningContent(summary) => {
 								if !item_message_content.is_empty() {
-									input_items.push(Self::message_input_item("assistant", item_message_content));
-									item_message_content = Vec::new();
+									input_items.push(Self::message_input_item(
+										"assistant",
+										std::mem::take(&mut item_message_content),
+									));
 								}
-								input_items.push(json!({
-									"type": "reasoning",
-									"encrypted_content": encrypted_content
-								}));
-							}
-							ContentPart::ReasoningContent(reasoning_summary) => {
-								if !item_message_content.is_empty() {
-									input_items.push(Self::message_input_item("assistant", item_message_content));
-									item_message_content = Vec::new();
-								}
-								input_items.push(json!({
-									"type": "reasoning",
-									"summary": [{"type": "summary_text", "text": reasoning_summary}]
-								}));
+								input_items.push(
+									json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": summary}]}),
+								);
 							}
 							ContentPart::ReasoningItem(reasoning_item) => {
 								if !item_message_content.is_empty() {
@@ -562,11 +672,16 @@ impl OpenAIRespAdapter {
 				ChatRole::Tool => {
 					for part in msg.content {
 						if let ContentPart::ToolResponse(tool_response) = part {
+							let response_type = if custom_call_ids.contains(&tool_response.call_id) {
+								"custom_tool_call_output"
+							} else {
+								"function_call_output"
+							};
 							input_items.push(json!({
-								"type": "function_call_output",
+								"type": response_type,
 								"call_id": tool_response.call_id,
 								"output": tool_response.content,
-							}))
+							}));
 						}
 					}
 
@@ -589,65 +704,61 @@ impl OpenAIRespAdapter {
 			name,
 			description,
 			schema,
+			custom_format,
 			strict,
 			config,
+			..
 		} = tool;
 
-		let tool_value = match name {
-			ToolName::WebSearch => {
-				let mut tool_value = json!({"type": "web_search"});
-				match config {
-					Some(ToolConfig::WebSearch(_ws_config)) => {
-						// FIXME: Implement what is posible in filters
-					}
-					Some(ToolConfig::Custom(config_value)) => {
-						// IMPORTANT: Here like anthropic, we merge it on top of the toll value
-						//            (and not as value of "name" as this would not fit that api)
-						//            Gemini does a `{name: config}` which fit that API
-						tool_value.x_merge(config_value)?;
-					}
-					None => (),
-				};
-				tool_value
-			}
-			ToolName::Custom(name) => {
-				let strict = strict;
-				let mut parameters = schema;
+		let builtin_web_search = matches!(&name, ToolName::WebSearch);
+		let name = match name {
+			ToolName::WebSearch => "web_search".to_string(),
+			ToolName::Custom(name) => name,
+		};
 
-				// When strict mode is enabled, OpenAI requires `additionalProperties: false`
-				// on every object node in the schema.
-				// Bifrost quickfix: only emit `strict` when it is explicitly configured.
-				if strict == Some(true)
-					&& let Some(ref mut schema_val) = parameters
-				{
-					schema_val.x_walk(|parent_map, prop_name| {
-						if prop_name == "type" {
-							let typ = parent_map.get("type").and_then(|v| v.as_str()).unwrap_or("");
-							if typ == "object" {
-								parent_map.insert("additionalProperties".to_string(), false.into());
-							}
+		let tool_value = if let Some(format) = custom_format {
+			json!({
+				"type": "custom",
+				"name": name,
+				"description": description,
+				"format": format,
+			})
+		} else {
+			match name.as_ref() {
+				"web_search" if builtin_web_search => {
+					let mut tool_value = json!({"type": "web_search"});
+					match config {
+						Some(ToolConfig::WebSearch(_ws_config)) => {
+							// FIXME: Implement what is posible in filters
 						}
-						true
-					});
+						Some(ToolConfig::Custom(config_value)) => {
+							// IMPORTANT: Here like anthropic, we merge it on top of the toll value
+							//            (and not as value of "name" as this would not fit that api)
+							//            Gemini does a `{name: config}` which fit that API
+							tool_value.x_merge(config_value)?;
+						}
+						None => (),
+					};
+					tool_value
 				}
+				name => {
+					let parameters = tool_parameters_schema(schema, strict == Some(true));
 
-				let mut tool_value = json!({
-					"type": "function",
-					"name": name,
-					"description": description,
-					"parameters": parameters,
-				});
-
-				if let Some(strict) = strict {
-					if let Some(function) = tool_value.as_object_mut() {
-						function.insert("strict".to_string(), strict.into());
-					}
+					json!({
+						"type": "function",
+						"name": name,
+						"description": description,
+						"parameters": parameters,
+						"strict": strict,
+					})
 				}
-
-				tool_value
 			}
 		};
 
+		let mut tool_value = tool_value;
+		if strict.is_none() {
+			tool_value.as_object_mut().expect("tool is an object").remove("strict");
+		}
 		Ok(tool_value)
 	}
 }
@@ -658,22 +769,73 @@ struct OpenAIRespRequestParts {
 	tools: Option<Vec<Value>>,
 }
 
+fn apply_resp_cache_breakpoint(_model_iden: &ModelIden, content: &mut [Value], _scope: &'static str) -> Result<()> {
+	let Some(content_block) = content.iter_mut().rev().find(|value| {
+		matches!(
+			value.get("type").and_then(Value::as_str),
+			Some("input_text" | "input_image" | "input_file")
+		)
+	}) else {
+		return Ok(());
+	};
+
+	content_block.x_insert("prompt_cache_breakpoint", json!({"mode": "explicit"}))?;
+	Ok(())
+}
+
 // endregion: --- Support
 
 // region:    --- Tests
 
 #[cfg(test)]
 mod tests {
+	type Result<T> = core::result::Result<T, Box<dyn std::error::Error>>;
+
 	use super::*;
 	use crate::adapter::AdapterKind;
-	use crate::chat::{ChatMessage, ChatOptions, Tool};
+	use crate::chat::{ChatMessage, ChatOptions, JsonSpec, Tool, ToolCall, ToolResponse};
+
+	#[test]
+	fn test_native_reasoning_replay_deduplicates_legacy_mirrors() {
+		use crate::chat::{ReasoningItem, ReasoningSummaryText};
+		let reasoning = ReasoningItem {
+			id: Some("rs_1".into()),
+			encrypted_content: Some("opaque".into()),
+			summary: vec![ReasoningSummaryText::new("summary")],
+			..Default::default()
+		};
+		let request = ChatRequest::new(vec![ChatMessage::assistant(MessageContent::from_parts(vec![
+			ContentPart::ReasoningItem(reasoning),
+			ContentPart::ThoughtSignature("opaque".into()),
+			ContentPart::ToolCall(ToolCall {
+				call_id: "call_1".into(),
+				fn_name: "lookup".into(),
+				fn_arguments: json!({}),
+				thought_signatures: Some(vec!["opaque".into()]),
+			}),
+		]))]);
+		let parts = OpenAIRespAdapter::into_openai_request_parts(&test_service_target().model, request, None).unwrap();
+		let items: Vec<_> = parts.input_items.iter().filter(|item| item["type"] == "reasoning").collect();
+		assert_eq!(items.len(), 1);
+		assert_eq!(items[0]["id"], "rs_1");
+		assert_eq!(items[0]["encrypted_content"], "opaque");
+		assert_eq!(items[0]["summary"][0]["text"], "summary");
+	}
+
+	#[test]
+	fn test_optional_strict_field_preserved() {
+		for strict in [None, Some(false), Some(true)] {
+			let value = OpenAIRespAdapter::tool_to_openai_tool(Tool::new("lookup").with_strict(strict)).unwrap();
+			assert_eq!(value.get("strict"), strict.map(Value::Bool).as_ref());
+		}
+	}
 
 	fn test_service_target() -> ServiceTarget {
 		let model = ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-codex");
 		ServiceTarget {
 			model,
 			auth: AuthData::from_single("test-api-key"),
-			endpoint: OpenAIRespAdapter::default_endpoint(),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
 		}
 	}
 
@@ -720,8 +882,8 @@ mod tests {
 			.append_message(ChatMessage::user("What's the weather?"))
 			.append_message(ChatMessage::assistant("The weather is sunny."));
 
-		let parts =
-			OpenAIRespAdapter::into_openai_request_parts(&model_iden, chat_req).expect("Should serialize successfully");
+		let parts = OpenAIRespAdapter::into_openai_request_parts(&model_iden, chat_req, None)
+			.expect("Should serialize successfully");
 
 		for item in parts.input_items.iter().filter(|item| item.get("role").is_some()) {
 			assert_eq!(
@@ -810,6 +972,201 @@ mod tests {
 		assert_eq!(value, json!({"type": "web_search"}));
 	}
 
+	#[test]
+	fn test_cache_control_without_eligible_content_does_not_fail_response_request() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let assistant_msg = ChatMessage::assistant(MessageContent::from_parts(vec![ContentPart::ToolCall(ToolCall {
+			call_id: "call_1".to_string(),
+			fn_name: "get_weather".to_string(),
+			fn_arguments: json!({}),
+			thought_signatures: None,
+		})]))
+		.with_options(CacheControl::Ephemeral);
+		let chat_req = ChatRequest::new(vec![ChatMessage::user("hello"), assistant_msg]);
+
+		let web_req =
+			OpenAIRespAdapter::to_web_request_data(target, ServiceType::Chat, chat_req, ChatOptionsSet::default())
+				.expect("unsupported breakpoint placement should be ignored");
+
+		assert_eq!(web_req.payload["prompt_cache_options"]["mode"], "explicit");
+	}
+
+	#[test]
+	fn custom_grammar_tool_and_roundtrip_use_responses_native_items() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let patch = "*** Begin Patch\n*** Update File: source.c\n@@\n-old\n+new\n*** End Patch\n";
+		let assistant = ChatMessage::assistant(vec![ToolCall {
+			call_id: "call_patch".to_string(),
+			fn_name: "apply_patch".to_string(),
+			fn_arguments: Value::String(patch.to_string()),
+			thought_signatures: None,
+		}]);
+		let response = ChatMessage::from(ToolResponse::new("call_patch", "Done!"));
+		let format = json!({
+			"type": "grammar",
+			"syntax": "lark",
+			"definition": "start: PATCH",
+		});
+		let request = ChatRequest::new(vec![ChatMessage::user("patch it"), assistant, response]).with_tools(vec![
+			Tool::new("apply_patch")
+				.with_description("Apply a patch")
+				.with_custom_format(format.clone()),
+		]);
+
+		let web_req =
+			OpenAIRespAdapter::to_web_request_data(target, ServiceType::Chat, request, ChatOptionsSet::default())
+				.unwrap();
+		assert_eq!(
+			web_req.payload["tools"][0],
+			json!({
+				"type": "custom",
+				"name": "apply_patch",
+				"description": "Apply a patch",
+				"format": format,
+			})
+		);
+		let input = web_req.payload["input"].as_array().unwrap();
+		assert!(input.iter().any(|item| {
+			item["type"] == "custom_tool_call" && item["call_id"] == "call_patch" && item["input"] == patch
+		}));
+		assert!(input.iter().any(|item| {
+			item["type"] == "custom_tool_call_output" && item["call_id"] == "call_patch" && item["output"] == "Done!"
+		}));
+	}
+
+	#[test]
+	fn test_extra_body_merged_into_response_payload() {
+		let chat_options = ChatOptions::default()
+			.with_top_p(0.3)
+			.with_extra_body(json!({"top_p": 0.9, "metadata": {"source": "test"}}));
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&chat_options));
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-mini"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("hello"),
+			options_set,
+		)
+		.expect("to_web_request_data should succeed");
+
+		assert_eq!(web_req.payload["top_p"], 0.9);
+		assert_eq!(web_req.payload["metadata"]["source"], "test");
+	}
+
+	#[test]
+	fn pydantic_union_schema_is_sanitized_for_responses() {
+		let schema = json!({
+			"type": "object",
+			"properties": {
+				"animal": {
+					"discriminator": {"propertyName": "kind"},
+					"oneOf": [{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}]
+				}
+			},
+			"$defs": {
+				"Cat": {
+					"type": "object",
+					"properties": {"kind": {"const": "cat"}},
+					"required": ["kind"]
+				},
+				"Dog": {
+					"type": "object",
+					"properties": {"kind": {"const": "dog"}},
+					"required": ["kind"]
+				}
+			}
+		});
+		let options = ChatOptions::default().with_response_format(JsonSpec::new("union", schema));
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&options));
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-mini"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("return an animal"),
+			options_set,
+		)
+		.unwrap();
+
+		let animal = &web_req.payload["text"]["format"]["schema"]["properties"]["animal"];
+		assert!(animal.get("oneOf").is_none());
+		assert_eq!(animal["discriminator"], json!({"propertyName": "kind"}));
+		assert_eq!(
+			animal["anyOf"],
+			json!([{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}])
+		);
+	}
+
+	#[test]
+	fn dynamic_map_schema_is_sent_to_backend_for_validation() {
+		let schema = json!({
+			"type": "object",
+			"properties": {
+				"lookup": {"type": "object", "additionalProperties": {"type": "integer"}}
+			}
+		});
+		let options = ChatOptions::default().with_response_format(JsonSpec::new("mapping", schema));
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&options));
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-mini"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("return a mapping"),
+			options_set,
+		)
+		.unwrap();
+
+		assert_eq!(
+			web_req.payload["text"]["format"]["schema"]["properties"]["lookup"]["additionalProperties"],
+			json!({"type": "integer"})
+		);
+	}
+
+	#[test]
+	fn test_tool_choice_specific_tool_serialized_on_response_payload() {
+		let chat_options = ChatOptions::default().with_tool_choice(ToolChoice::tool("get_weather"));
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&chat_options));
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-mini"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let chat_req = ChatRequest::from_user("weather").with_tools(vec![Tool::new("get_weather")]);
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(target, ServiceType::Chat, chat_req, options_set)
+			.expect("to_web_request_data should succeed");
+
+		assert_eq!(
+			web_req.payload["tool_choice"],
+			json!({
+				"type": "function",
+				"name": "get_weather"
+			})
+		);
+	}
+
 	/// Test that assistant message text content uses "output_text" type (not "input_text").
 	///
 	/// This is required by OpenAI's Responses API - assistant content is model output,
@@ -826,8 +1183,8 @@ mod tests {
 			.append_message(ChatMessage::assistant("The weather is sunny."));
 
 		// Serialize to OpenAI Responses API format
-		let parts =
-			OpenAIRespAdapter::into_openai_request_parts(&model_iden, chat_req).expect("Should serialize successfully");
+		let parts = OpenAIRespAdapter::into_openai_request_parts(&model_iden, chat_req, None)
+			.expect("Should serialize successfully");
 
 		// Find the assistant message in input_items
 		let assistant_msg = parts
@@ -857,6 +1214,169 @@ mod tests {
 			content_type, "output_text",
 			"Assistant message content should use 'output_text' type, not 'input_text'"
 		);
+	}
+
+	#[test]
+	fn test_gpt_5_6_responses_defaults_to_explicit_cache_mode() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("hello"),
+			ChatOptionsSet::default(),
+		)
+		.expect("to_web_request_data should succeed");
+
+		assert_eq!(web_req.payload["prompt_cache_options"]["mode"], "explicit");
+		assert!(web_req.payload["prompt_cache_options"].get("ttl").is_none());
+		assert!(
+			web_req.payload["input"][0]["content"][0]
+				.get("prompt_cache_breakpoint")
+				.is_none()
+		);
+	}
+
+	#[test]
+	fn test_gpt_6_responses_defaults_to_explicit_cache_mode() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("hello"),
+			ChatOptionsSet::default(),
+		)
+		.expect("to_web_request_data should succeed");
+
+		assert_eq!(web_req.payload["prompt_cache_options"]["mode"], "explicit");
+		assert!(web_req.payload["prompt_cache_options"].get("ttl").is_none());
+		assert!(
+			web_req.payload["input"][0]["content"][0]
+				.get("prompt_cache_breakpoint")
+				.is_none()
+		);
+	}
+
+	#[test]
+	fn test_gpt_5_6_codex_responses_endpoint_omits_prompt_cache_options() -> Result<()> {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: Endpoint::from_static("https://chatgpt.com/backend-api/codex/"),
+		};
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("hello"),
+			ChatOptionsSet::default(),
+		)?;
+
+		assert!(web_req.payload.get("prompt_cache_options").is_none());
+		Ok(())
+	}
+
+	#[test]
+	fn test_gpt_5_6_responses_cache_key_uses_api_default_cache_mode() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6-mini"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let chat_options = ChatOptions::default().with_prompt_cache_key("stable-key");
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&chat_options));
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("hello"),
+			options_set,
+		)
+		.expect("to_web_request_data should succeed");
+
+		assert!(web_req.payload.get("prompt_cache_options").is_none());
+		assert!(
+			web_req.payload["input"][0]["content"][0]
+				.get("prompt_cache_breakpoint")
+				.is_none()
+		);
+	}
+
+	#[test]
+	fn test_gpt_5_6_responses_places_breakpoint_on_last_eligible_content_block() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let chat_req = ChatRequest::new(vec![
+			ChatMessage::user(vec![
+				ContentPart::from_text("stable text"),
+				ContentPart::from_binary_url("image/png", "https://example.com/image.png", None),
+				ContentPart::from_text("last text"),
+			])
+			.with_options(CacheControl::Ephemeral),
+		]);
+
+		let web_req =
+			OpenAIRespAdapter::to_web_request_data(target, ServiceType::Chat, chat_req, ChatOptionsSet::default())
+				.expect("to_web_request_data should succeed");
+
+		let blocks = web_req.payload["input"][0]["content"]
+			.as_array()
+			.expect("message content should be an array");
+		assert!(blocks[0].get("prompt_cache_breakpoint").is_none());
+		assert!(blocks[1].get("prompt_cache_breakpoint").is_none());
+		assert_eq!(blocks[2]["prompt_cache_breakpoint"]["mode"], "explicit");
+	}
+
+	#[test]
+	fn test_gpt_5_6_responses_ignores_tool_cache_control() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.6"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let chat_req = ChatRequest::from_user("hello")
+			.append_tool(Tool::new("get_weather").with_cache_control(CacheControl::Ephemeral));
+
+		let web_req =
+			OpenAIRespAdapter::to_web_request_data(target, ServiceType::Chat, chat_req, ChatOptionsSet::default())
+				.expect("tool cache control should be ignored");
+
+		assert_eq!(web_req.payload["prompt_cache_options"]["mode"], "explicit");
+		assert!(web_req.payload["tools"][0].get("prompt_cache_breakpoint").is_none());
+	}
+
+	#[test]
+	fn test_gpt_5_5_responses_keeps_legacy_cache_retention() {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAIResp, "gpt-5.5"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		};
+		let chat_options = ChatOptions::default().with_cache_control(CacheControl::Ephemeral24h);
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&chat_options));
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			target,
+			ServiceType::Chat,
+			ChatRequest::from_user("hello"),
+			options_set,
+		)
+		.expect("to_web_request_data should succeed");
+
+		assert_eq!(web_req.payload["prompt_cache_retention"], "24h");
+		assert!(web_req.payload.get("prompt_cache_options").is_none());
 	}
 }
 

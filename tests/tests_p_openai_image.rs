@@ -1,13 +1,13 @@
 //! Tests for OpenAI image generation
 
 use genai::Client;
-use genai::chat::{ContentPart, ImageRequest, ImageSource};
+use genai::chat::{BinarySource, ContentPart, ImageRequest};
 
 const MODEL: &str = "dall-e-3";
 
 #[tokio::test]
 async fn test_openai_image_generation_simple() -> Result<(), Box<dyn std::error::Error>> {
-	let client = Client::default();
+	let client = Client::new()?;
 
 	let image_req = ImageRequest::from_prompt("A simple red circle on white background")
 		.with_size("1024x1024")
@@ -21,16 +21,16 @@ async fn test_openai_image_generation_simple() -> Result<(), Box<dyn std::error:
 
 	// Verify the first image is the correct type
 	match &image_res.images[0] {
-		ContentPart::Image { source, .. } => match source {
-			ImageSource::Url(url) => {
+		ContentPart::Binary(genai::chat::Binary { source, .. }) => match source {
+			BinarySource::Url(url) => {
 				assert!(!url.is_empty(), "URL should not be empty");
 				println!("Generated image URL: {}", url);
 			}
-			ImageSource::Base64(_) => {
+			BinarySource::Base64(_) => {
 				panic!("Expected URL format, got Base64");
 			}
 		},
-		_ => panic!("Expected ContentPart::Image"),
+		_ => panic!("Expected ContentPart::Binary"),
 	}
 
 	Ok(())
@@ -38,7 +38,7 @@ async fn test_openai_image_generation_simple() -> Result<(), Box<dyn std::error:
 
 #[tokio::test]
 async fn test_openai_image_generation_multiple() -> Result<(), Box<dyn std::error::Error>> {
-	let client = Client::default();
+	let client = Client::new()?;
 
 	let image_req = ImageRequest::from_prompt("A simple geometric shape")
 		.with_n(2)
@@ -56,7 +56,7 @@ async fn test_openai_image_generation_multiple() -> Result<(), Box<dyn std::erro
 
 #[tokio::test]
 async fn test_openai_image_generation_b64() -> Result<(), Box<dyn std::error::Error>> {
-	let client = Client::default();
+	let client = Client::new()?;
 
 	let image_req = ImageRequest::from_prompt("A simple blue square")
 		.with_size("1024x1024")
@@ -70,16 +70,16 @@ async fn test_openai_image_generation_b64() -> Result<(), Box<dyn std::error::Er
 
 	// Verify the first image is base64 encoded
 	match &image_res.images[0] {
-		ContentPart::Image { source, .. } => match source {
-			ImageSource::Base64(data) => {
+		ContentPart::Binary(genai::chat::Binary { source, .. }) => match source {
+			BinarySource::Base64(data) => {
 				assert!(!data.is_empty(), "Base64 data should not be empty");
 				println!("Generated image as base64, length: {}", data.len());
 			}
-			ImageSource::Url(_) => {
+			BinarySource::Url(_) => {
 				panic!("Expected Base64 format, got URL");
 			}
 		},
-		_ => panic!("Expected ContentPart::Image"),
+		_ => panic!("Expected ContentPart::Binary"),
 	}
 
 	Ok(())
@@ -87,7 +87,7 @@ async fn test_openai_image_generation_b64() -> Result<(), Box<dyn std::error::Er
 
 #[tokio::test]
 async fn test_unsupported_adapter_image_generation() -> Result<(), Box<dyn std::error::Error>> {
-	let client = Client::default();
+	let client = Client::new()?;
 
 	let image_req = ImageRequest::from_prompt("A test image");
 

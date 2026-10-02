@@ -9,19 +9,24 @@
 
 // region:    --- Modules
 
+mod macros;
+
 mod adapter_kind;
 mod adapter_types;
 mod adapters;
 mod dispatcher;
-mod dispatcher_macros;
 
 // -- Flatten (private, crate, public)
-use adapters::*;
+// use adapters::*;
 
 pub(crate) use adapter_types::*;
 pub(crate) use dispatcher::*;
 
 pub use adapter_kind::*;
+
+pub mod gemini_ix {
+	pub use super::adapters::gemini_ix::{EnrichedEvent, GroundingToolCount, UrlCitation};
+}
 
 // -- Crate modules
 pub(crate) mod inter_stream;

@@ -7,22 +7,22 @@ use genai::resolver::AuthData;
 
 // "gemini-2.5-flash" "gemini-2.5-pro" "gemini-2.5-flash-lite"
 // "gemini-2.5-flash-zero"
-const MODEL_GPRO_3: &str = "gemini-3-pro-preview";
+// const MODEL_GPRO_3: &str = "gemini-3-pro-preview";
 const MODEL_FLASH_3: &str = "gemini-3-flash-preview"; // pure gem, fast, cheap, and good!
-const MODEL_FLASH_2_5: &str = "gemini-2.5-flash";
-const MODEL_NS: &str = "gemini::gemini-2.5-flash";
+const MODEL_FLASH_LITE: &str = "gemini-3.1-flash-lite";
+const MODEL_NS: &str = "gemini::gemini-3.1-flash-lite";
 
 // region:    --- Chat
 
 #[tokio::test]
 async fn test_chat_simple_ok() -> TestResult<()> {
-	common_tests::common_test_chat_simple_ok(MODEL_FLASH_2_5, None).await
+	common_tests::common_test_chat_simple_ok(MODEL_FLASH_LITE, None).await
 }
 
 #[tokio::test]
 async fn test_chat_reasoning_ok() -> TestResult<()> {
 	common_tests::common_test_chat_reasoning_ok(
-		MODEL_GPRO_3,
+		MODEL_FLASH_3,
 		ReasoningEffort::Low,
 		Some(Check::REASONING_USAGE | Check::REASONING_USAGE),
 	)
@@ -36,22 +36,22 @@ async fn test_chat_namespaced_ok() -> TestResult<()> {
 
 #[tokio::test]
 async fn test_chat_multi_system_ok() -> TestResult<()> {
-	common_tests::common_test_chat_multi_system_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_multi_system_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
 async fn test_chat_json_structured_ok() -> TestResult<()> {
-	common_tests::common_test_chat_json_structured_ok(MODEL_FLASH_2_5, Some(Check::USAGE)).await
+	common_tests::common_test_chat_json_structured_ok(MODEL_FLASH_LITE, Some(Check::USAGE)).await
 }
 
 #[tokio::test]
 async fn test_chat_temperature_ok() -> TestResult<()> {
-	common_tests::common_test_chat_temperature_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_temperature_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
 async fn test_chat_stop_sequences_ok() -> TestResult<()> {
-	common_tests::common_test_chat_stop_sequences_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_stop_sequences_ok(MODEL_FLASH_LITE).await
 }
 
 // endregion: --- Chat
@@ -80,6 +80,11 @@ async fn test_chat_stream_capture_content_ok() -> TestResult<()> {
 }
 
 #[tokio::test]
+async fn test_chat_stream_frame_sink_ok() -> TestResult<()> {
+	common_tests::common_test_chat_stream_frame_sink_ok(MODEL_FLASH_3).await
+}
+
+#[tokio::test]
 async fn test_chat_stream_capture_all_ok() -> TestResult<()> {
 	common_tests::common_test_chat_stream_capture_all_ok(MODEL_FLASH_3, None).await
 }
@@ -96,22 +101,22 @@ async fn test_chat_stream_capture_all_ok() -> TestResult<()> {
 
 #[tokio::test]
 async fn test_chat_binary_image_b64_ok() -> TestResult<()> {
-	common_tests::common_test_chat_image_b64_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_image_b64_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
 async fn test_chat_binary_pdf_b64_ok() -> TestResult<()> {
-	common_tests::common_test_chat_pdf_b64_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_pdf_b64_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
 async fn test_chat_binary_image_file_ok() -> TestResult<()> {
-	common_tests::common_test_chat_image_file_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_image_file_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
 async fn test_chat_binary_multi_b64_ok() -> TestResult<()> {
-	common_tests::common_test_chat_multi_binary_b64_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_chat_multi_binary_b64_ok(MODEL_FLASH_LITE).await
 }
 
 // endregion: --- Binary Tests
@@ -120,12 +125,12 @@ async fn test_chat_binary_multi_b64_ok() -> TestResult<()> {
 
 #[tokio::test]
 async fn test_tool_simple_ok() -> TestResult<()> {
-	common_tests::common_test_tool_simple_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_tool_simple_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
 async fn test_tool_full_flow_ok() -> TestResult<()> {
-	common_tests::common_test_tool_full_flow_ok(MODEL_FLASH_2_5).await
+	common_tests::common_test_tool_full_flow_ok(MODEL_FLASH_LITE).await
 }
 
 #[tokio::test]
@@ -133,7 +138,7 @@ async fn test_tool_deterministic_history_gemini_3_ok() -> TestResult<()> {
 	use genai::chat::{ChatMessage, ChatRequest, Tool, ToolCall, ToolResponse};
 	use serde_json::json;
 
-	let client = genai::Client::default();
+	let client = genai::Client::new()?;
 
 	let weather_tool = Tool::new("get_weather").with_schema(json!({
 		"type": "object",
@@ -163,7 +168,7 @@ async fn test_tool_deterministic_history_gemini_3_ok() -> TestResult<()> {
 
 	// This verifies that the adapter correctly injects 'skip_thought_signature_validator'.
 	// (Otherwise Gemini 3 would return a 400 error.)
-	let chat_res = client.exec_chat(MODEL_GPRO_3, chat_req, None).await?;
+	let chat_res = client.exec_chat(MODEL_FLASH_3, chat_req, None).await?;
 
 	assert!(
 		chat_res.first_text().is_some(),
@@ -180,7 +185,7 @@ async fn test_tool_google_web_search_ok() -> TestResult<()> {
 	use serde_json::json;
 
 	// -- Fixtures & Setup
-	let client = genai::Client::default();
+	let client = genai::Client::new()?;
 	let web_search_tool = Tool::new("googleSearch").with_config(json!({}));
 	let chat_req =
 		ChatRequest::from_user("What is the latest version of Rust? (be concise)").append_tool(web_search_tool);
@@ -201,7 +206,7 @@ async fn test_tool_google_web_search_ok() -> TestResult<()> {
 
 #[tokio::test]
 async fn test_resolver_auth_ok() -> TestResult<()> {
-	common_tests::common_test_resolver_auth_ok(MODEL_FLASH_2_5, AuthData::from_env("GEMINI_API_KEY")).await
+	common_tests::common_test_resolver_auth_ok(MODEL_FLASH_LITE, AuthData::from_env("GEMINI_API_KEY")).await
 }
 
 // endregion: --- Resolver Tests
@@ -210,7 +215,7 @@ async fn test_resolver_auth_ok() -> TestResult<()> {
 
 #[tokio::test]
 async fn test_list_models() -> TestResult<()> {
-	common_tests::common_test_list_models(AdapterKind::Gemini, "gemini-3-pro-preview").await
+	common_tests::common_test_list_models(AdapterKind::Gemini, "gemini-3.1-flash-lite").await
 }
 
 // endregion: --- List

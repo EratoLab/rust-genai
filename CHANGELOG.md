@@ -1,51 +1,203 @@
 `.` minor | `-` Fix | `+` Addition | `^` improvement | `!` Change | `>` Refactor
 
+## v0.7.0-beta.x
 
-## v0.6.0-beta WIP - [v0.6.0-alpha](https://github.com/jeremychone/rust-genai/compare/v0.5.3...HEAD)
+(see [v0.7.0 migration](docs/migration/migration-v_0_6_to_0_7.md) | [genai beta versions](https://crates.io/crates/genai/versions))
 
+### API Breaking Changes
 
-- `!` API CHANGE - `ContentPart::CustomPart.model_iden` is now `Option`
-- `!` API CHANGE - `all_model_names()` - now live (with AuthResolver support)
-- `!` openai_resp - gate `reasoning.encrypted_content` on `capture_reasoning_content`
-- `!` openai_resp - make `reasoning.summary` opt-in for `capture_reasoning_content`
-- `!` gemini - make `thinkingConfig/includeThoughts` opt-in for `capture_reasoning_content`
-- `!` groq - providers must be addressed via namespaced model (`groq::_model_name`)
-- `+` provider - add Google Vertex adapter with Gemini and Anthropic support
-- `+` anthropic - add JSON schema support
-- `+` API NEW - New `ModelSpec` to define custom endpoint, model, .. 
-- `+` API NEW - add openai resp stateful sessions — `previous_response_id`, `store`, `response_id` (PR #168)
-- `+` API NEW - Add `ContentPart::ReasoningContent` support
-- `+` API NEW - expose provider `stop_reason` in chat responses
-- `+` API NEW - add typed and normalized built-in tools, `ToolName`, `ToolConfig`, `WebSearch`, and related tool support
-- `+` API NEW - WebSearch builtin tool spport for Anthropic, OpenAI, Gemini
-- `+` tests - add yakbak Gemini streaming replay test
-- `+` tests - add yakbak HTTP record/replay integration test infrastructure
-- `+` provider - add Aliyun adapter, namespace only
-- `^` API NEW - chat-level prompt cache `CacheControl` with openai prompt_cache_key Support
-- `^` perf - enable HTTP optimizations, gzip, `TCP_NODELAY`, and HTTP/2 tuning
-- `^` API NEW - Add support for `ReasoningEffort::Max` (Anthropic) and `ReasoningEffort::XHigh` (OpenAI) 
-- `^` ollama - implement native API support (BIG)
-- `^` openai - route GPT-5 models through the OpenAI Responses API
-- `^` openai - now support prompt_cache_key in `ChatOptions` (and `prompt_cache_retention` via `CacheControl`)
-- `^` openai - add request-level prompt cache support and use `instructions` for Responses API system prompts
-- `^` anthropic - add support for adaptive thinking
-- `^` doc - sync llm api reference, spec rules, and tool spec
-- `^` anthropic - emit incremental `ToolCallChunk` events during streaming
-- `-` openai_resp - fix buffering of incomplete UTF-8 sequences across stream chunks
-- `-` openai - capture inline usage from `finish_reason` stream chunks
-- `-` anthropic - guard against null `tool_call` arguments in request serialization
-- `-` anthropic - implement missing prompt caching fixes, cache token capture and normalization, TTL support, and per-part cache control support
-- `-` gemini - support parallel tool calls in streaming adapter
-- `-` openai - fix streamer to emit delta content from `finish_reason` message
-- `-` gemini - fix JSON schema compatibility and usage-only stream tail handling
-- `-` openai - surface SSE error payloads in streaming
-- `-` openai - fix recursive issue on tool handling
-- `-` gemini - fix tool serialization to use `functionDeclarations` camelCase
-- `>` ModelName - add `Static` and `Shared` inner support
-- `>` adapter - update `Adapter` trait with `DEFAULT_API_KEY_ENV_NAME` and update implementations
-- `>` AuthData - add `None` variant
-- `>` openai - relayout adapter implementation and shared code
-- `>` examples - rename examples
+- `!` API CHANGE: `Client::new()` construction and `ClientBuilder::build()` are now fallible, returning `Result<Client>`. 
+  - `Client::default()` has been removed and replaced by `Client::new() -> Result<Client>`. 
+  - This eliminates internal `.expect(...)` panics during HTTP client initialization, aligning with genai's zero-panic strategy. (PR #292)
+- `!` API CHANGE: `ReasoningEffort::None` is renamed to `ReasoningEffort::Zero`, avoiding confusion with `Option::None`. The canonical keyword is now `"zero"` (was `"none"`), `as_keyword()` and `Display` emit `"zero"`, and `from_keyword()` still accepts `"none"` as a backward-compatible alias.
+- `!` API CHANGE: `JsonSpec::schema_with_additional_properties_false` is removed. Provider adapters now sanitize schemas as required by their target API. `JsonSchemaDialect` and `sanitize_json_schema(...)` are available for explicit schema sanitization.
+- `!` API CHANGE: When serializing genai types to json, Optional fields with `None` are now omitted from JSON instead of serialized as `null`. ([migration guide](docs/migration/migration-v_0_6_to_0_7.md) | [merged PR search](https://github.com/jeremychone/rust-genai/pulls?q=is%3Apr+is%3Amerged+in%3Atitle+%22types+json+serialization+now+skip+none%22))
+
+### API Minor Changes (New Properties / Variants)
+
+- `!` API CHANGE: `Error::HttpError` adds a `headers: Box<HeaderMap>` field carrying the response headers of failed streaming HTTP calls.
+- `!` API CHANGE: `Tool` adds the public `custom_format: Option<Value>` field for provider-native freeform custom-tool formats. Downstream `Tool` struct literals must add `custom_format: None`, or preferably migrate to `Tool::new(...)` and builder methods. `Tool::with_custom_format(...)` is the new builder API.
+- `!` API CHANGE: `ChatOptions` adds the public `raw_frame_sink: Option<Arc<dyn ChatFrameSink>>` field for observing raw stream frames across providers. Downstream `ChatOptions` struct literals must add `raw_frame_sink: None` or use `..Default::default()`.
+- `+` Add `ClientBuilder::append_provider_config`, `ClientConfig::append_provider_config`, and `ClientConfig::provider_config` to configure per-adapter endpoint and auth targets declaratively without custom resolver closures. (PR #289)
+
+### Behavior Refinement / Changes
+
+- Chat:
+  - `-` Preserve each tool call's thought signatures when converting `Vec<ToolCall>` into an assistant message, avoiding duplicate OpenAI Responses reasoning items and incorrect Gemini signature pairing. ([#306](https://github.com/jeremychone/rust-genai/issues/306)) (PR #307)
+- Anthropic:
+  - `Zero` now positively disables reasoning, whereas it previously triggered adaptive thinking.
+  - Sonnet 5 sends `thinking: {"type": "disabled"}`, because thinking is on by default.
+  - Other models omit `thinking` and `output_config.effort`.
+  - Fable and Mythos omit `thinking`, because it is always on and cannot be explicitly disabled.
+  - The Anthropic `-zero` model suffix is canonical, while `-none` remains a backward-compatible alias. Both map to `Zero` and are stripped.
+  - `^` Preserve signed thinking blocks and thought signatures across streaming and non-streaming tool turns. Rebuilds thinking blocks ahead of text and tool calls, adds `ChatResponse::into_assistant_message_for_tool_use`, and safely omits unpaired thinking blocks. (PR #275)
+  - `-` Map `usage.output_tokens_details.thinking_tokens` to `completion_tokens_details.reasoning_tokens` on the non-streaming path, so the thinking share of `output_tokens` reads the same way as for the OpenAI and Gemini adapters; `completion_tokens` is unchanged, since Anthropic's `output_tokens` already includes it. (PR #303)
+- Gemini:
+  - `-` Keep a `thoughtSignature` next to the part it arrived on. The response keeps wire order instead of hoisting every signature to the front (consecutive text parts still merge), each function call mirrors its own signature in `thought_signatures` rather than the first call carrying all of them, and on the way back a signature is embedded in the text or `functionCall` part it precedes, with `ToolCall.thought_signatures` honoured when no signature part precedes the call. Fixes a two-call turn whose second call lost its signature and whose first call carried the wrong one, and a text-plus-call turn whose signature moved onto the text. (PR #302)
+  - `^` Map `ReasoningEffort::Zero` to a budget of `0`, which might be rejected by the provider on some models.
+- OpenAI and Bedrock:
+  - `^` Apply the `ReasoningEffort::Zero` rename to OpenAI and Bedrock adapter mappings while preserving provider-specific keyword mappings.
+- Client:
+  - `-` Apply `ServiceTargetResolver` when resolving adapter config in `Client::all_model_names()`. (PR #288)
+- Bedrock:
+  - `^` `bedrock_sigv4` now reads `AuthData` as an AWS profile name, rather than ignoring it; a shared `AuthResolver` that returns a non-profile value for every adapter now triggers a profile lookup. (PR #310)
+
+### New Providers
+
+- `+` **AtlasCloud**: default env `ATLASCLOUD_API_KEY`, endpoint `https://api.atlascloud.ai/v1/` (activated on `atlascloud::` namespace) (PR #259)
+- `+` **Requesty**: OpenAI-compatible gateway, default env `REQUESTY_API_KEY`, endpoint `https://router.requesty.ai/v1/` (activated on `requesty::` namespace) (PR #317)
+- `+` **Qwen Cloud**: default env `QWEN_CLOUD_API_KEY`, endpoint `https://dashscope-intl.aliyuncs.com/compatible-mode/v1/` (activated on `qwen_cloud::` namespace)
+- `+` **Kimi**: default env `KIMI_API_KEY`, endpoint `https://api.moonshot.ai/v1/` (activated on `kimi::` namespace or `kimi-` model prefix)
+- `+` **OMLX**: default env `OMLX_API_KEY` (can be absent), endpoint `OMLX_ENDPOINT` (default `http://127.0.0.1:8000/v1/`), OpenAI adapter with chat template kwargs (activated on `omlx::` namespace or `omlx-` model prefix)
+- `+` **Custom Adapter (`genai_{n}::`)**:
+  - Generic OpenAI-compatible adapter routing for custom or self-hosted endpoints by number index `n`.
+  - Configured via environment variables `GENAI_{n}_ENDPOINT` (required) and `GENAI_{n}_API_KEY` (optional).
+  - Example (custom for omlx):
+    - Model: `genai_1::gemma-4-12B-it-8bit`
+    - Env: `GENAI_1_ENDPOINT=http://127.0.0.1:8000/v1/`
+    - Env: `GENAI_1_API_KEY=secret_key` (optional)
+- `+` **Gemini Interactions API (`gemini_ix::`)**: default env `GEMINI_API_KEY`, endpoint `https://generativelanguage.googleapis.com/v1beta/` (activated on `gemini_ix::` namespace) (PR #293)
+  - Opt-in adapter for Google Gemini Interactions API supporting server-side conversation state (`previous_response_id` and `store`).
+  - Full streaming and non-streaming support for function calling, thought signatures, media and binary inputs, and structured JSON output.
+  - Exposes `genai::adapter::gemini_ix` helper types (`EnrichedEvent`, `UrlCitation`, `GroundingToolCount`) for decoding search grounding citations and server-side tool metadata via `ChatFrameSink`.
+
+### Additions & Fixes
+
+- `-` ChatOptions - Allow partial deserialization without `stop_sequences`, defaulting it to an empty vector. (PR #285)
+- `+` Adapter - Add `AdapterKind::all()` to enumerate built-in adapters, excluding `Custom`. (PR #286)
+- `+` Error - Add `Error::status()` and `webc::Error::status()` accessors for HTTP status inspection. (PR #287)
+- `+` Chat - Add `ChatFrameSink` and `ChatOptions::with_raw_frame_sink` / `with_raw_frame_fn` to observe raw stream frames across providers. (PR #290)
+- Anthropic:
+  - `+` Expose streaming SSE ping messages as provider-neutral `ChatStreamEvent::Heartbeat` events, allowing callers to distinguish a live long-running stream from a stall. (PR #271)
+  - `+` Add prompt caching on tools via `Tool::with_cache_control`, and make request-level `ChatOptions::with_cache_control` automatically apply a cache breakpoint to the static (tools+system) prefix, which was previously ignored. `Ephemeral24h` is documented as clamped to Anthropic's max `1h` TTL.
+  - `+` Support the `extra_body` `ChatOptions` field, merging extra request body fields. ([#255](https://github.com/jeremychone/rust-genai/pull/255))
+  - `-` Capture streaming cache tokens from the `message_delta` fallback. (PR #258)
+  - `-` Fix Anthropic streaming usage capture to treat `message_start` and `message_delta` usage as cumulative snapshots, preventing token over-counting. (PR #279)
+  - `-` Fix: reuse Client WebClient for model listing. ([#249](https://github.com/jeremychone/rust-genai/pull/249))
+  - `+` Sanitize JSON Schema for structured responses and strict tools. (PR #263)
+  - `^` Preserve signed thinking blocks and thought signatures across streaming and non-streaming tool turns. (PR #275)
+- OpenAI:
+  - `-` Propagate Responses API streaming `error` events as `genai::Error::ChatResponse` and cleanly terminate the stream. (PR #296)
+  - `+` Capture OpenRouter's `reasoning_details` (signed, encrypted and summary reasoning blocks) as `Custom` parts on the non-streaming path and echo them verbatim, in order, on assistant messages, so a multi-turn tool round trip through OpenRouter keeps the model's continuity token; `reasoning_content` is still echoed beside them. (PR #301)
+  - `+` Route GPT-6 models (such as `gpt-6-astra`) to the OpenAI Responses API adapter.
+  - `+` Support OpenAI Responses freeform custom tools with grammar-constrained raw-string input. Custom tools serialize as `type: "custom"`, custom tool-call input streams incrementally, and round-trips as `custom_tool_call` / `custom_tool_call_output` items. (PR #266)
+  - `^` Capture `cache_write_tokens` from prompt-cache usage and normalize it to `Usage.prompt_tokens_details.cache_creation_tokens` for Chat Completions and Responses API payloads.
+  - `^` GPT-5.6 and later now use cache opt-in only. Here is how to opt in: (see [PR #260](https://github.com/jeremychone/rust-genai/pull/260))
+    - Set a request-level cache intent with `ChatOptions::with_cache_control(...)` or provide a `prompt_cache_key`. OpenAI then uses `prompt_cache_options.mode = "implicit"` and manages cache placement without an invented content breakpoint.
+    - Set message-level cache control to use explicit mode and place one cache breakpoint on the last eligible content block. Chat Completions supports text, image, audio, file, and refusal blocks. Responses supports input text, input image, and input file blocks.
+    - Otherwise, when there is no request-level cache intent, `prompt_cache_key`, message-level cache control, or tool-level cache control, the mode is set to `"explicit"` with no breakpoint. Nothing is implicitly cached.
+    - Tool-level cache control is ignored by OpenAI because the supported protocols do not provide a valid tool-definition breakpoint representation. It does not change the cache mode, fail serialization, or emit an unsupported breakpoint field.
+    - Message-level cache placement is best effort. When a controlled message has no eligible content block, OpenAI omits the breakpoint and continues request serialization without failing.
+    - This policy applies only to native OpenAI Chat Completions and Responses requests for GPT-5.6 and later. Older OpenAI models retain legacy cache-retention behavior, and OpenAI-compatible adapters do not receive these OpenAI-specific fields.
+    - Existing normalized usage continues to expose cache reads through `cached_tokens` and cache writes through `cache_creation_tokens`.
+  - `+` Sanitize JSON Schema for structured responses and strict tools. (PR #263)
+- Gemini:
+  - `-` Send all accumulated thought signatures with their corresponding parts on multi-turn tool calls. (PR #316)
+  - `-` Count server-side built-in tool-use tokens in normalized prompt usage and allow mixing built-in and user-defined function tools. (PR #284)
+  - `^` Forward JSON Schema raw via `responseJsonSchema` and `parametersJsonSchema`. (PR #257)
+  - `-` Protect known model names such as `deepseek-r1-zero` from reasoning suffix stripping by using a whitelist in `from_model_name()`.
+- Bedrock:
+  - `-` Fix Bedrock streamer to queue and preserve frame events after `Start`, preventing dropped text deltas or tool-call chunks from the initial frame. (PR #297)
+  - `-` Refresh SigV4 credentials before they expire instead of caching the first `provide_credentials()` snapshot for the life of the process, mirroring the AWS SDK identity cache (10s early refresh, 15-minute default TTL, deduplicated refreshes, jitter), so long-lived processes stop failing with signature errors. (PR #308)
+  - `-` Accept `AWS_BEARER_TOKEN_BEDROCK` as a fallback for `BEDROCK_API_KEY` in the `bedrock_api` adapter, with an empty value falling through to the next candidate; an explicit `AuthData` is still used as-is. (PR #308)
+  - `-` Build the `bedrock_sigv4` request URL for the region that is signed, fixing `SignatureDoesNotMatch` when the region comes from `~/.aws/config` or IMDS; user-supplied endpoints (VPC endpoint, proxy, gateway) are left untouched. (PR #308)
+  - `+` Select the AWS profile per client in `bedrock_sigv4` via `AuthData` (`Key("<profile>")`, `FromEnv("<VAR>")`, or `MultiKeys({ "profile": "<name>" })`); `None` or a blank value keeps the ambient chain (`AWS_PROFILE`, else `default`). The credential cache is now per profile, each keeping its own provider, region, and credentials, refreshed before expiry; same-profile concurrent refreshes are no longer deduplicated, since the lock is not held across a fetch (one profile's slow fetch does not block another). (PR #310)
+- Ollama:
+  - `^` Map `prompt_eval_cached_count` to `Usage.prompt_tokens_details.cached_tokens` in streaming and non-streaming usage. (PR #318)
+  - `+` Map `ChatOptions::reasoning_effort` to Ollama's top-level `think` body param: `Zero` -> `false`, `Minimal`/`Low` -> `"low"`, `Medium` -> `"medium"`, `High` -> `"high"`, `XHigh`/`Max` -> `"max"`, `Budget(_)` -> `true` (model default level); the param is omitted when unset. (PR #312)
+  - `-` Emit every event-bearing field of an NDJSON line instead of only the first, so fields sharing a line (e.g., `thinking` + `content`), every tool call of a line, and every line of a web chunk are no longer dropped. Events are buffered in stream order and drained before polling the inner stream, and the queued `End` event preserves the final `done` line's events, `done_reason`, and usage captures. (PR #311)
+- Cross-provider adapters:
+  - `^` Move messages after tools in JSON payloads for better prompt cache utilization. (PR #262)
+- OpenTelemetry:
+  - `-` Fix `otel` feature compilation, by covering the `CacheBreakpointNoEligibleContent` error variant in the `error.type` derivation (broken since v0.7.0-beta.18).
+  - `-` Cover `Error::ClientBuildFail` in the `error.type` derivation, fixing `otel` compilation when `bedrock-sigv4` is enabled. (PR #310)
+  - `+` Add optional OpenTelemetry GenAI semantic-convention instrumentation behind the new `otel` feature, off by default, using a pure `tracing` bridge with no extra dependencies.
+    - Auto-instruments `exec_chat`, `exec_chat_stream`, and `exec_embed` as `gen_ai.*` spans, including operation, provider, request params, server address/port, usage tokens, finish reasons, response id/model, streaming time-to-first-chunk, and `error.type`. Prompt and response content capture is opt-in via `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`. Adds opt-in `genai::otel` helpers for agent, workflow, and tool spans, plus the evaluation-result event. Export by wiring `tracing-opentelemetry` in the application. See `docs/otel.md` and `examples/c12-otel.rs`.
+
+## 2026-06-06 [v0.6.5](https://github.com/jeremychone/rust-genai/compare/v0.6.4...v0.6.5)
+
+- `-` fix: capture OpenAI stream usage tail (PR #242)
+
+## 2026-06-01 [v0.6.4](https://github.com/jeremychone/rust-genai/compare/v0.6.3...v0.6.4)
+
+- `+` NEW PROVIDER: MiniMax ([https://platform.minimax.io/](platform.minimax.io/)) with `MiniMax` or `minimax` prefixes, or `minimax::` namespace.
+- `^` build - reqwest TLS is now selectable via cargo features: `rustls-tls` (default; rustls + aws-lc-rs + OS trust store) and `native-tls`. 
+  - reqwest switches to `default-features = false` with all previously-implicit features pinned explicitly; the default (`rustls-tls`) uses the same crypto backend as before, so HTTPS keeps working out of the box. BYO crypto provider / custom CA / mTLS via `ClientBuilder::with_reqwest`. Enabling both backends at once fails fast with a `compile_error!` instead of silently picking one.
+- `>` Refactored `Antrophic` adapter with `antropic_shared.rs` (internal)
+
+## 2026-05-29 - [v0.6.3](https://github.com/jeremychone/rust-genai/compare/v0.6.2...v0.6.3)
+
+- `^` use adaptive thinking for opus 4.7 (and above)
+
+## 2026-05-27 - [v0.6.2](https://github.com/jeremychone/rust-genai/compare/v0.6.1...v0.6.2)
+
+- `-` fix - openai_resp: tolerate response.completed events without `output` field (PR #236)
+- `^` adapter/openai - Fix ReasoningEffort::Max mapping to 'max' keyword
+
+## 2026-05-24 - [v0.6.1](https://github.com/jeremychone/rust-genai/compare/v0.6.0...v0.6.1)
+
+- `^` openai shared adapter - remove OpenAI only guard on reasoning suffix
+  - now all openai compatible adapters get the reasoning suffix resolved
+
+## 2026-05-22 - [v0.6.0](https://github.com/jeremychone/rust-genai/compare/v0.5.3...v0.6.0)
+
+- API changes:
+  - `+` API NEW - `all_model_names(adapter_kind, provider_config)` - added `ProviderConfig` for model listing (endpoint/auth overrides)
+  - `!` API CHANGE - `all_model_names()` - now live (with AuthResolver support)
+  - `+` API NEW - New `ModelSpec` to define custom endpoint, model, ..
+  - `+` API NEW - add openai resp stateful sessions — `previous_response_id`, `store`, `response_id` (PR #168)
+  - `+` API NEW - Add `ContentPart::ReasoningContent` support
+  - `+` API NEW - expose provider `stop_reason` in chat responses
+  - `+` API NEW - add typed and normalized built-in tools, `ToolName`, `ToolConfig`, `WebSearch`, and related tool support
+  - `+` API NEW - WebSearch builtin tool spport for Anthropic, OpenAI, Gemini
+  - `^` API NEW - chat-level prompt cache `CacheControl` with openai prompt_cache_key Support
+  - `^` API NEW - Add support for `ReasoningEffort::Max` (Anthropic) and `ReasoningEffort::XHigh` (OpenAI)
+  - `^` openai - now support prompt_cache_key in `ChatOptions` (and `prompt_cache_retention` via `CacheControl`)
+  - `!` openai_resp - gate `reasoning.encrypted_content` on `capture_reasoning_content`
+  - `!` openai_resp - make `reasoning.summary` opt-in for `capture_reasoning_content`
+  - `!` gemini - make `thinkingConfig/includeThoughts` opt-in for `capture_reasoning_content`
+  - `!` groq - providers must be addressed via namespaced model (`groq::_model_name`)
+  - `>` AuthData - add `None` variant
+- New Providers:
+    - AWS Bedrock (`bedrock_api` and `bedrock_sigv4` adapters)
+    - `open_router`
+    - `vertex` (with Gemini and Anthropic support)
+    - `github_copilot` (GitHub Models API)
+    - `opencode_go`
+    - `baidu`
+    - `aliyun`
+    - `moonshot`
+    - `aihubmix`
+    - `ollama_cloud` (Ollama Cloud)
+- Other additions & enhancements:
+  - `!` zai - now use `zai_coding` for the plan based (not `coding` anymore)
+  - `^` gemini - use provider-returned `call_id` for tool calls (PR #232)
+  - `+` anthropic - add JSON schema support
+  - `^` perf - enable HTTP optimizations, gzip, `TCP_NODELAY`, and HTTP/2 tuning
+  - `^` ollama - implement native API support (BIG)
+  - `^` openai - route GPT-5 models through the OpenAI Responses API
+  - `^` openai - add request-level prompt cache support and use `instructions` for Responses API system prompts
+  - `^` anthropic - add support for adaptive thinking
+  - `^` anthropic - emit incremental `ToolCallChunk` events during streaming
+- Others:
+  - `^` docs - comprehensive update of LLM API reference, README, and migration guide for v0.6.0
+  - `^` doc - sync llm api reference, spec rules, and tool spec
+  - `+` tests - add yakbak Gemini streaming replay test
+  - `+` tests - add yakbak HTTP record/replay integration test infrastructure
+  - `>` ModelName - add `Static` and `Shared` inner support
+  - `>` adapter - update `Adapter` trait with `DEFAULT_API_KEY_ENV_NAME` and update implementations
+  - `>` openai - relayout adapter implementation and shared code
+  - `>` examples - rename examples
+  - `-` openai_resp - fix buffering of incomplete UTF-8 sequences across stream chunks
+  - `-` openai - capture inline usage from `finish_reason` stream chunks
+  - `-` anthropic - guard against null `tool_call` arguments in request serialization
+  - `-` anthropic - implement missing prompt caching fixes, cache token capture and normalization, TTL support, and per-part cache control support
+  - `-` gemini - support parallel tool calls in streaming adapter
+  - `-` openai - fix streamer to emit delta content from `finish_reason` message
+  - `-` gemini - fix JSON schema compatibility and usage-only stream tail handling
+  - `-` openai - surface SSE error payloads in streaming
+  - `-` openai - fix recursive issue on tool handling
+  - `-` gemini - fix tool serialization to use `functionDeclarations` camelCase
 
 ## 2026-01-31 - [v0.5.3](https://github.com/jeremychone/rust-genai/compare/v0.5.2...v0.5.3)
 
