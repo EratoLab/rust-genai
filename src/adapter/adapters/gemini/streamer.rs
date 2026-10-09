@@ -245,6 +245,7 @@ mod tests {
 	use super::*;
 	use crate::adapter::AdapterKind;
 	use crate::chat::ChatOptions;
+	use crate::webc::StreamRequest;
 	use futures::StreamExt;
 	use serde_json::json;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -285,7 +286,11 @@ mod tests {
 		});
 		let options = ChatOptions::default().with_capture_tool_calls(true);
 		let mut stream = GeminiStreamer::new(
-			EventSourceStream::new(reqwest::Client::new().get(format!("http://{addr}/"))),
+			EventSourceStream::new(StreamRequest::new(
+				reqwest::Client::new().get(format!("http://{addr}/")),
+				None,
+				None,
+			)),
 			ModelIden::new(AdapterKind::Gemini, "gemini-test"),
 			ChatOptionsSet::default().with_chat_options(Some(&options)),
 		);
