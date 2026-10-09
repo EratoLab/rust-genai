@@ -282,3 +282,26 @@ async fn test_yakbak_gemini_multi_turn_thought_signatures() -> TestResult<()> {
 
 	Ok(())
 }
+
+/// Synthetic fixture: exercises the fork image-edit API without a live provider.
+#[tokio::test]
+async fn test_fork_image_edit_retains_binary_and_usage() -> TestResult<()> {
+	use genai::chat::{Binary, BinarySource, ContentPart, ImageEditRequest};
+	let (client, _server) = replay_client("gemini", "fork_image_edit").await?;
+	let source = Binary::from_base64("image/png", "aW1hZ2U=", None);
+	let options = ChatOptions::default().with_capture_raw_body(true);
+	let response = client
+		.exec_image_edit(
+			"gemini-2.5-flash-image",
+			ImageEditRequest::new("make it blue", source),
+			Some(&options),
+		)
+		.await?;
+	assert_eq!(response.images.len(), 1);
+	assert!(
+		matches!(&response.images[0], ContentPart::Binary(binary) if matches!(binary.source, BinarySource::Base64(_)))
+	);
+	assert_eq!(response.usage.unwrap().total_tokens, Some(30));
+	assert!(response.captured_raw_body.is_some());
+	Ok(())
+}

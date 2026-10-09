@@ -48,6 +48,12 @@ pub(super) fn build_service_url(
 	let encoded = urlencode_path_segment(model_name);
 
 	let url = match service_type {
+		ServiceType::Image => {
+			return Err(Error::AdapterNotSupported {
+				adapter_kind: adapter_kind,
+				feature: "image generation".into(),
+			});
+		}
 		ServiceType::Chat => format!("{base_url}model/{encoded}/converse"),
 		ServiceType::ChatStream => format!("{base_url}model/{encoded}/converse-stream"),
 		ServiceType::Embed => {

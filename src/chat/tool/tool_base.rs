@@ -52,6 +52,7 @@ pub struct Tool {
 	/// When `true`, the provider enforces strict schema validation on tool-call arguments.
 	/// For OpenAI and Anthropic this sets `"strict": true` and sanitizes the schema for
 	/// the provider's constrained-decoding dialect.
+	/// Defaults to `Some(false)`; use `None` to omit the provider field.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub strict: Option<bool>,
 
@@ -117,7 +118,7 @@ impl Tool {
 			description: None,
 			schema: None,
 			custom_format: None,
-			strict: None,
+			strict: Some(false),
 			config: None,
 			cache_control: None,
 			eager_input_streaming: None,
@@ -151,9 +152,9 @@ impl Tool {
 		self
 	}
 
-	/// Enable strict schema validation for tool-call arguments on providers that support it.
-	pub fn with_strict(mut self, strict: bool) -> Self {
-		self.strict = Some(strict);
+	/// Configure strict schema validation; pass `None` to omit the provider field.
+	pub fn with_strict(mut self, strict: impl Into<Option<bool>>) -> Self {
+		self.strict = strict.into();
 		self
 	}
 

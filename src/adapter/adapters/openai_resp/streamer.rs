@@ -1,7 +1,7 @@
 use super::RespResponse;
 use crate::adapter::adapters::support::{StreamerCapturedData, StreamerOptions, new_frame_tap};
 use crate::adapter::inter_stream::{InterStreamEnd, InterStreamEvent};
-use crate::chat::{ChatOptionsSet, StopReason, ToolCall};
+use crate::chat::{ChatOptionsSet, ReasoningItem, ReasoningSummaryText, StopReason, ToolCall};
 use crate::webc::{Event, EventSourceStream};
 use crate::{Error, ModelIden, Result};
 use serde::Deserialize;
@@ -10,6 +10,65 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use value_ext::JsonValueExt;
+
+fn reasoning_item_from_value(item: &Value) -> Option<ReasoningItem> {
+	if item.x_get_str("type").ok() != Some("reasoning") {
+		return None;
+	}
+
+	let id = item.x_get_str("id").ok().map(ToString::to_string);
+	let encrypted_content = item.x_get_str("encrypted_content").ok().map(ToString::to_string);
+	let status = item.x_get_str("status").ok().map(ToString::to_string);
+
+	let summary = item
+		.get("summary")
+		.and_then(Value::as_array)
+		.map(|items| {
+			items
+				.iter()
+				.filter_map(|summary_item| {
+					if summary_item.x_get_str("type").ok() == Some("summary_text") {
+						summary_item
+							.x_get_str("text")
+							.ok()
+							.map(|text| ReasoningSummaryText::new(text.to_string()))
+					} else {
+						None
+					}
+				})
+				.collect::<Vec<_>>()
+		})
+		.unwrap_or_default();
+
+	let content = item
+		.get("content")
+		.and_then(Value::as_array)
+		.map(|items| {
+			items
+				.iter()
+				.filter_map(|content_item| {
+					if content_item.x_get_str("type").ok() == Some("reasoning_text") {
+						content_item.x_get_str("text").ok().map(ToString::to_string)
+					} else {
+						None
+					}
+				})
+				.collect::<Vec<_>>()
+		})
+		.unwrap_or_default();
+
+	if id.is_none() && encrypted_content.is_none() && status.is_none() && summary.is_empty() && content.is_empty() {
+		return None;
+	}
+
+	Some(ReasoningItem {
+		id,
+		summary,
+		content,
+		encrypted_content,
+		status,
+	})
+}
 
 pub struct OpenAIRespStreamer {
 	inner: EventSourceStream,
@@ -192,22 +251,21 @@ impl futures::Stream for OpenAIRespStreamer {
 						}
 
 						RespStreamEvent::OutputItemDone { output_index, item } => {
-							// Capture encrypted reasoning blobs from `type: "reasoning"`
-							// items as they finalise. Some Responses-API-shaped proxies
-							// don't include `response.output` in the terminal
-							// `response.completed` event — they emit reasoning items only
-							// via this stream of `output_item.done` events. Reading them
-							// here keeps the prefix cache round-trip working regardless
-							// of whether the backend echoes `output` at the end.
-							if self.options.capture_reasoning_content
-								&& item.x_get_str("type").ok() == Some("reasoning")
-								&& let Ok(encrypted) = item.x_get_str("encrypted_content")
-								&& !encrypted.is_empty()
+							// Capture native reasoning even when response.completed omits output.
+							if (self.options.capture_reasoning_content
+								|| self.options.capture_encrypted_reasoning_content)
+								&& let Some(mut reasoning) = reasoning_item_from_value(&item)
 							{
-								self.captured_data
-									.thought_signatures
-									.get_or_insert_with(Vec::new)
-									.push(encrypted.to_string());
+								if !self.options.capture_encrypted_reasoning_content {
+									reasoning.encrypted_content = None;
+								}
+								if let Some(blob) = &reasoning.encrypted_content {
+									self.captured_data
+										.thought_signatures
+										.get_or_insert_with(Vec::new)
+										.push(blob.clone());
+								}
+								self.captured_data.reasoning_items.get_or_insert_with(Vec::new).push(reasoning);
 							}
 							if item.x_get_str("type").ok() == Some("custom_tool_call") {
 								let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
@@ -341,21 +399,25 @@ impl futures::Stream for OpenAIRespStreamer {
 								self.captured_data.tool_calls = Some(tool_calls.clone());
 							}
 
-							// Extract encrypted reasoning content from output items
-							// (OpenAI equivalent of Gemini thought signatures).
-							// Only used as a fallback — `output_item.done` is the
-							// primary source. Some backends don't echo `output` in
-							// `response.completed` (it comes back empty), but for
-							// backends that do, this picks up anything missed.
-							if self.options.capture_reasoning_content && self.captured_data.thought_signatures.is_none()
+							// Extract provider-native reasoning items for stateless Responses API replay.
+							if self.options.capture_reasoning_content
+								|| self.options.capture_encrypted_reasoning_content
 							{
-								let mut thought_sigs: Vec<String> = Vec::new();
-								for item in &response.output {
-									if item.x_get_str("type").ok() == Some("reasoning")
-										&& let Ok(encrypted) = item.x_get_str("encrypted_content")
-									{
-										thought_sigs.push(encrypted.to_string());
+								let mut reasoning_items =
+									response.output.iter().filter_map(reasoning_item_from_value).collect::<Vec<_>>();
+								let thought_sigs = if self.options.capture_encrypted_reasoning_content {
+									reasoning_items
+										.iter()
+										.filter_map(|item| item.encrypted_content.clone())
+										.collect::<Vec<_>>()
+								} else {
+									for item in &mut reasoning_items {
+										item.encrypted_content = None;
 									}
+									Vec::new()
+								};
+								if !reasoning_items.is_empty() {
+									self.captured_data.reasoning_items = Some(reasoning_items);
 								}
 								if !thought_sigs.is_empty() {
 									self.captured_data.thought_signatures = Some(thought_sigs);
@@ -367,6 +429,7 @@ impl futures::Stream for OpenAIRespStreamer {
 								captured_stop_reason: self.captured_data.stop_reason.take().map(StopReason::from),
 								captured_text_content: self.captured_data.content.take(),
 								captured_reasoning_content: self.captured_data.reasoning_content.take(),
+								captured_reasoning_items: self.captured_data.reasoning_items.take(),
 								captured_tool_calls: self.captured_data.tool_calls.take(),
 								captured_thought_signatures: self.captured_data.thought_signatures.take(),
 								captured_thought_blocks: None,
@@ -401,6 +464,7 @@ impl futures::Stream for OpenAIRespStreamer {
 								captured_stop_reason: self.captured_data.stop_reason.take().map(StopReason::from),
 								captured_text_content: self.captured_data.content.take(),
 								captured_reasoning_content: self.captured_data.reasoning_content.take(),
+								captured_reasoning_items: self.captured_data.reasoning_items.take(),
 								captured_tool_calls: self.captured_data.tool_calls.take(),
 								captured_thought_signatures: None,
 								captured_thought_blocks: None,
@@ -446,6 +510,7 @@ impl futures::Stream for OpenAIRespStreamer {
 							captured_stop_reason: self.captured_data.stop_reason.take().map(StopReason::from),
 							captured_text_content: self.captured_data.content.take(),
 							captured_reasoning_content: self.captured_data.reasoning_content.take(),
+							captured_reasoning_items: None,
 							captured_tool_calls: self.captured_data.tool_calls.take(),
 							captured_thought_signatures: None,
 							captured_thought_blocks: None,

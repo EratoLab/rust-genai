@@ -409,7 +409,7 @@ fn user_content_to_converse_blocks(content: MessageContent) -> Vec<Value> {
 			ContentPart::ToolCall(_) => {}
 			ContentPart::ThoughtSignature(_) => {}
 			ContentPart::ReasoningContent(_) => {}
-			ContentPart::Custom(_) => {}
+			ContentPart::ReasoningItem(_) | ContentPart::Custom(_) => {}
 		}
 	}
 	blocks
@@ -480,7 +480,7 @@ fn assistant_content_to_converse_blocks(content: MessageContent, publisher: Bedr
 			// Unsupported in assistant role for Converse.
 			ContentPart::Binary(_) => {}
 			ContentPart::ToolResponse(_) => {}
-			ContentPart::Custom(_) => {}
+			ContentPart::ReasoningItem(_) | ContentPart::Custom(_) => {}
 			// Consumed above.
 			ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_) => {}
 		}

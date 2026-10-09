@@ -240,6 +240,12 @@ impl Adapter for BaiduAdapter {
 		let base_url = baidu_info.endpoint.base_url();
 
 		let url = match (baidu_info.protocol, service_type) {
+			(_, ServiceType::Image) => {
+				return Err(crate::Error::AdapterNotSupported {
+					adapter_kind: AdapterKind::Baidu,
+					feature: "image generation".into(),
+				});
+			}
 			// OpenAI protocol endpoints
 			(BaiduProtocol::OpenAI, ServiceType::Chat | ServiceType::ChatStream) => {
 				format!("{base_url}chat/completions")

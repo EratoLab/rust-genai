@@ -67,6 +67,7 @@ async fn test_yakbak_openai_resp_reasoning_stream() -> TestResult<()> {
 		.with_reasoning_effort(ReasoningEffort::Low)
 		.with_capture_content(true)
 		.with_capture_reasoning_content(true)
+		.with_capture_encrypted_reasoning_content(true)
 		.with_capture_usage(true);
 
 	let stream_res = client
@@ -309,6 +310,7 @@ async fn test_yakbak_openai_resp_reasoning_stream_completed_empty() -> TestResul
 		.with_reasoning_effort(ReasoningEffort::Low)
 		.with_capture_content(true)
 		.with_capture_reasoning_content(true)
+		.with_capture_encrypted_reasoning_content(true)
 		.with_capture_usage(true);
 
 	let stream_res = client
@@ -588,6 +590,36 @@ async fn check_stream_error(scenario: &str, partial: bool) -> TestResult<()> {
 			"no success End or further chunks after error"
 		);
 		assert!(stream.next().await.is_none());
+	}
+	Ok(())
+}
+
+#[tokio::test]
+async fn test_reasoning_encryption_remains_opt_in_on_all_capture_paths() -> TestResult<()> {
+	for cassette in ["reasoning_stream", "reasoning_stream_completed_empty"] {
+		for capture_plaintext in [false, true] {
+			let (client, _server) = replay_client("openai_resp", cassette).await?;
+			let options = ChatOptions::default().with_capture_reasoning_content(capture_plaintext);
+			let response = client
+				.exec_chat_stream(
+					"openai_resp::gpt-5.4-mini",
+					ChatRequest::from_user("Why is the sky blue?"),
+					Some(&options),
+				)
+				.await?;
+			let end = extract_stream_end(response.stream).await?.stream_end;
+			assert!(end.captured_thought_signatures().unwrap_or_default().is_empty());
+			assert!(
+				end.captured_reasoning_items
+					.as_ref()
+					.into_iter()
+					.flatten()
+					.all(|item| item.encrypted_content.is_none())
+			);
+			if !capture_plaintext {
+				assert!(end.captured_reasoning_items.is_none());
+			}
+		}
 	}
 	Ok(())
 }

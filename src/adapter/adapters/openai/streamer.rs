@@ -61,10 +61,6 @@ fn capture_usage_tail(
 		return;
 	}
 
-	if captured_usage.as_ref().is_some_and(usage_has_token_counts) {
-		return;
-	}
-
 	if let Some(usage) = take_usage(message_data, "usage", adapter_kind) {
 		*captured_usage = Some(usage);
 	}
@@ -203,6 +199,7 @@ impl futures::Stream for OpenAIStreamer {
 							captured_stop_reason: self.captured_data.stop_reason.take().map(StopReason::from),
 							captured_text_content: self.captured_data.content.take(),
 							captured_reasoning_content: self.captured_data.reasoning_content.take(),
+							captured_reasoning_items: None,
 							captured_tool_calls,
 							captured_thought_signatures: None,
 							captured_thought_blocks: None,
@@ -455,6 +452,19 @@ mod tests {
 
 		let mut empty = serde_json::json!({"delta": {"role": "assistant"}});
 		assert_eq!(take_delta_content(&mut empty), (None, None));
+	}
+
+	#[test]
+	fn test_azure_usage_tail_overrides_earlier_counters() {
+		let mut usage = Some(Usage {
+			prompt_tokens: Some(0),
+			completion_tokens: Some(0),
+			total_tokens: Some(0),
+			..Default::default()
+		});
+		let mut frame = serde_json::json!({"usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19}});
+		capture_usage_tail(&mut usage, &mut frame, AdapterKind::OpenAI, true);
+		assert_eq!(usage.unwrap().total_tokens, Some(19));
 	}
 
 	#[test]

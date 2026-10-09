@@ -146,6 +146,10 @@ impl Adapter for GeminiAdapter {
 			ServiceType::Chat => format!("{base_url}models/{model_name}:generateContent"),
 			ServiceType::ChatStream => format!("{base_url}models/{model_name}:streamGenerateContent?alt=sse"),
 			ServiceType::Embed => format!("{base_url}models/{model_name}:embedContent"), // Gemini embeddings API
+			ServiceType::Image => {
+				// Gemini doesn't support image generation through this API
+				format!("{base_url}unsupported")
+			}
 		};
 		Ok(url)
 	}
@@ -675,7 +679,7 @@ impl GeminiAdapter {
 
 							ContentPart::ReasoningContent(_) => {}
 							// Custom are ignored for this logic
-							ContentPart::Custom(_) => {}
+							ContentPart::ReasoningItem(_) | ContentPart::Custom(_) => {}
 						}
 					}
 
@@ -935,6 +939,7 @@ impl GeminiModelPart {
 				ContentPart::Binary(_)
 				| ContentPart::ToolResponse(_)
 				| ContentPart::ReasoningContent(_)
+				| ContentPart::ReasoningItem(_)
 				| ContentPart::Custom(_) => {}
 			}
 		}

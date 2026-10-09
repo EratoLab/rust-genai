@@ -77,6 +77,7 @@ impl Adapter for OpenAIRespAdapter {
 	/// - `.instructions` For now we do not use the top ".instructions" (genai::ChatRequest.system),
 	///   but just add this top system as a regular system message.
 	/// - `.summary` reasoning summary is opt-in via `ChatOptions.capture_reasoning_content(true)` → `"detailed"`
+	/// - encrypted reasoning content is opt-in via `ChatOptions.capture_encrypted_reasoning_content(true)`
 	///
 	fn to_web_request_data(
 		target: ServiceTarget,
@@ -211,9 +212,8 @@ impl Adapter for OpenAIRespAdapter {
 			payload.x_insert("reasoning", reasoning_obj)?;
 		}
 
-		// -- Opt-in: request encrypted reasoning content (thought signatures)
-		// when the caller explicitly asks for reasoning content capture.
-		if chat_options.capture_reasoning_content() == Some(true) {
+		// -- Opt-in: request encrypted reasoning content (thought signatures).
+		if chat_options.capture_encrypted_reasoning_content() == Some(true) {
 			payload.x_insert("include", json!(["reasoning.encrypted_content"]))?;
 		}
 
@@ -394,6 +394,7 @@ impl OpenAIRespAdapter {
 		let suffix = match service_type {
 			ServiceType::Chat | ServiceType::ChatStream => "responses",
 			ServiceType::Embed => "embeddings", // TODO: Probably needs to say not supported
+			ServiceType::Image => "unsupported",
 		};
 		let mut full_url = base_url.join(suffix).map_err(|err| {
 			Error::Internal(format!(
@@ -402,6 +403,14 @@ impl OpenAIRespAdapter {
 		})?;
 		full_url.set_query(original_query_params);
 		Ok(full_url.to_string())
+	}
+
+	fn message_input_item(role: &str, content: impl Into<Value>) -> Value {
+		json!({
+			"type": "message",
+			"role": role,
+			"content": content.into()
+		})
 	}
 
 	/// Takes the genai ChatMessages and builds the OpenAIChatRequestParts
@@ -426,7 +435,7 @@ impl OpenAIRespAdapter {
 
 		// -- Process the system
 		if let Some(system_msg) = chat_req.system {
-			input_items.push(json!({"role": "system", "content": system_msg}));
+			input_items.push(Self::message_input_item("system", system_msg));
 		}
 
 		let mut unamed_file_count = 0;
@@ -448,9 +457,9 @@ impl OpenAIRespAdapter {
 						if cache_controlled {
 							let mut values = vec![json!({"type": "input_text", "text": content})];
 							apply_resp_cache_breakpoint(model_iden, &mut values, "message")?;
-							input_items.push(json!({"role": "system", "content": values}));
+							input_items.push(Self::message_input_item("system", values));
 						} else {
-							input_items.push(json!({"role": "system", "content": content}))
+							input_items.push(Self::message_input_item("system", content))
 						}
 					}
 					// TODO: Probably need to warn if it is a ToolCalls type of content
@@ -462,7 +471,7 @@ impl OpenAIRespAdapter {
 					if msg.content.is_text_only() && !cache_controlled {
 						// NOTE: for now, if no content, just return empty string (respect current logic)
 						let content = json!(msg.content.joined_texts().unwrap_or_else(String::new));
-						input_items.push(json! ({"role": "user", "content": content}));
+						input_items.push(Self::message_input_item("user", content));
 					} else {
 						let mut values: Vec<Value> = Vec::new();
 
@@ -522,6 +531,7 @@ impl OpenAIRespAdapter {
 								ContentPart::ToolResponse(_) => (),
 								ContentPart::ThoughtSignature(_) => (),
 								ContentPart::ReasoningContent(_) => (),
+								ContentPart::ReasoningItem(_) => (),
 								// Custom are ignored for this logic
 								ContentPart::Custom(_) => {}
 							}
@@ -529,7 +539,7 @@ impl OpenAIRespAdapter {
 						if cache_controlled {
 							apply_resp_cache_breakpoint(model_iden, &mut values, "message")?;
 						}
-						input_items.push(json! ({"role": "user", "content": values}));
+						input_items.push(Self::message_input_item("user", values));
 					}
 				}
 
@@ -539,35 +549,28 @@ impl OpenAIRespAdapter {
 					// In the new OpenAI Responses API, the tool call are just items out of assistant message
 					let mut item_message_content: Vec<Value> = Vec::new();
 
-					// Pre-pass: encrypted reasoning blobs from prior turns must be
-					// carried back as top-level `{type: "reasoning"}` input items
-					// to keep the Responses-API prefix cache warm. Without this,
-					// even a verbatim resend of a prior turn re-processes every
-					// token. They precede the assistant message they belong to,
-					// mirroring the order the API emits them in the streaming
-					// response. The blobs ride in on `ContentPart::ThoughtSignature`
-					// parts (from `StreamEnd::captured_content`) or on
-					// `ToolCall::thought_signatures` (rust-genai's streamer stashes
-					// captured blobs there when there are tool calls).
+					// Deduplicate legacy signatures against native reasoning items and tool-call mirrors.
+					let mut replayed_blobs = msg
+						.content
+						.iter()
+						.filter_map(|part| {
+							if let ContentPart::ReasoningItem(item) = part {
+								item.encrypted_content.clone()
+							} else {
+								None
+							}
+						})
+						.collect::<std::collections::HashSet<_>>();
 					for part in msg.content.iter() {
-						if let ContentPart::ThoughtSignature(blob) = part {
-							input_items.push(json!({
-								"type": "reasoning",
-								"encrypted_content": blob,
-								"summary": [],
-							}));
-						}
-					}
-					for part in msg.content.iter() {
-						if let ContentPart::ToolCall(tool_call) = part
-							&& let Some(sigs) = tool_call.thought_signatures.as_ref()
-						{
-							for blob in sigs {
-								input_items.push(json!({
-									"type": "reasoning",
-									"encrypted_content": blob,
-									"summary": [],
-								}));
+						let blobs = match part {
+							ContentPart::ThoughtSignature(blob) => vec![blob],
+							ContentPart::ToolCall(call) => call.thought_signatures.iter().flatten().collect(),
+							_ => Vec::new(),
+						};
+						for blob in blobs {
+							if replayed_blobs.insert(blob.clone()) {
+								input_items
+									.push(json!({"type": "reasoning", "encrypted_content": blob, "summary": []}));
 							}
 						}
 					}
@@ -583,11 +586,7 @@ impl OpenAIRespAdapter {
 							ContentPart::ToolCall(tool_call) => {
 								// Make sure to create the assistant message
 								if !item_message_content.is_empty() {
-									input_items.push(json!({
-										"type": "message",
-										"role": "assistant",
-										"content": item_message_content
-									}));
+									input_items.push(Self::message_input_item("assistant", item_message_content));
 									item_message_content = Vec::new();
 								}
 								if custom_tool_names.contains(&tool_call.fn_name) {
@@ -616,10 +615,48 @@ impl OpenAIRespAdapter {
 							// TODO: Probably need towarn on this one (probably need to add binary here)
 							ContentPart::Binary(_) => {}
 							ContentPart::ToolResponse(_) => {}
-							// ThoughtSignature and ReasoningContent are emitted as
-							// top-level `type:reasoning` items in the pre-pass above.
+							// Legacy signatures are emitted in the pre-pass above.
 							ContentPart::ThoughtSignature(_) => {}
-							ContentPart::ReasoningContent(_) => {}
+							ContentPart::ReasoningContent(summary) => {
+								if !item_message_content.is_empty() {
+									input_items.push(Self::message_input_item(
+										"assistant",
+										std::mem::take(&mut item_message_content),
+									));
+								}
+								input_items.push(
+									json!({"type": "reasoning", "summary": [{"type": "summary_text", "text": summary}]}),
+								);
+							}
+							ContentPart::ReasoningItem(reasoning_item) => {
+								if !item_message_content.is_empty() {
+									input_items.push(Self::message_input_item("assistant", item_message_content));
+									item_message_content = Vec::new();
+								}
+								let mut item = Map::new();
+								item.insert("type".into(), "reasoning".into());
+								if let Some(id) = reasoning_item.id {
+									item.insert("id".into(), id.into());
+								}
+								if !reasoning_item.summary.is_empty() {
+									item.insert("summary".into(), json!(reasoning_item.summary));
+								}
+								if !reasoning_item.content.is_empty() {
+									let content = reasoning_item
+										.content
+										.into_iter()
+										.map(|text| json!({"type": "reasoning_text", "text": text}))
+										.collect::<Vec<_>>();
+									item.insert("content".into(), content.into());
+								}
+								if let Some(encrypted_content) = reasoning_item.encrypted_content {
+									item.insert("encrypted_content".into(), encrypted_content.into());
+								}
+								if let Some(status) = reasoning_item.status {
+									item.insert("status".into(), status.into());
+								}
+								input_items.push(Value::Object(item));
+							}
 							// Custom are ignored for this logic
 							ContentPart::Custom(_) => {}
 						}
@@ -627,11 +664,7 @@ impl OpenAIRespAdapter {
 
 					// Make sure we handle the rest of the assistant message
 					if !item_message_content.is_empty() {
-						input_items.push(json!({
-							"type": "message",
-							"role": "assistant",
-							"content": item_message_content
-						}));
+						input_items.push(Self::message_input_item("assistant", item_message_content));
 					}
 				}
 
@@ -677,6 +710,7 @@ impl OpenAIRespAdapter {
 			..
 		} = tool;
 
+		let builtin_web_search = matches!(&name, ToolName::WebSearch);
 		let name = match name {
 			ToolName::WebSearch => "web_search".to_string(),
 			ToolName::Custom(name) => name,
@@ -691,7 +725,7 @@ impl OpenAIRespAdapter {
 			})
 		} else {
 			match name.as_ref() {
-				"web_search" => {
+				"web_search" if builtin_web_search => {
 					let mut tool_value = json!({"type": "web_search"});
 					match config {
 						Some(ToolConfig::WebSearch(_ws_config)) => {
@@ -708,8 +742,7 @@ impl OpenAIRespAdapter {
 					tool_value
 				}
 				name => {
-					let strict = strict.unwrap_or(false);
-					let parameters = tool_parameters_schema(schema, strict);
+					let parameters = tool_parameters_schema(schema, strict == Some(true));
 
 					json!({
 						"type": "function",
@@ -722,6 +755,10 @@ impl OpenAIRespAdapter {
 			}
 		};
 
+		let mut tool_value = tool_value;
+		if strict.is_none() {
+			tool_value.as_object_mut().expect("tool is an object").remove("strict");
+		}
 		Ok(tool_value)
 	}
 }
@@ -756,7 +793,184 @@ mod tests {
 
 	use super::*;
 	use crate::adapter::AdapterKind;
-	use crate::chat::{ChatMessage, ChatOptions, JsonSpec, Tool, ToolCall, ToolChoice, ToolResponse};
+	use crate::chat::{ChatMessage, ChatOptions, JsonSpec, Tool, ToolCall, ToolResponse};
+
+	#[test]
+	fn test_native_reasoning_replay_deduplicates_legacy_mirrors() {
+		use crate::chat::{ReasoningItem, ReasoningSummaryText};
+		let reasoning = ReasoningItem {
+			id: Some("rs_1".into()),
+			encrypted_content: Some("opaque".into()),
+			summary: vec![ReasoningSummaryText::new("summary")],
+			..Default::default()
+		};
+		let request = ChatRequest::new(vec![ChatMessage::assistant(MessageContent::from_parts(vec![
+			ContentPart::ReasoningItem(reasoning),
+			ContentPart::ThoughtSignature("opaque".into()),
+			ContentPart::ToolCall(ToolCall {
+				call_id: "call_1".into(),
+				fn_name: "lookup".into(),
+				fn_arguments: json!({}),
+				thought_signatures: Some(vec!["opaque".into()]),
+			}),
+		]))]);
+		let parts = OpenAIRespAdapter::into_openai_request_parts(&test_service_target().model, request, None).unwrap();
+		let items: Vec<_> = parts.input_items.iter().filter(|item| item["type"] == "reasoning").collect();
+		assert_eq!(items.len(), 1);
+		assert_eq!(items[0]["id"], "rs_1");
+		assert_eq!(items[0]["encrypted_content"], "opaque");
+		assert_eq!(items[0]["summary"][0]["text"], "summary");
+	}
+
+	#[test]
+	fn test_optional_strict_field_preserved() {
+		for strict in [None, Some(false), Some(true)] {
+			let value = OpenAIRespAdapter::tool_to_openai_tool(Tool::new("lookup").with_strict(strict)).unwrap();
+			assert_eq!(value.get("strict"), strict.map(Value::Bool).as_ref());
+		}
+	}
+
+	fn test_service_target() -> ServiceTarget {
+		let model = ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-codex");
+		ServiceTarget {
+			model,
+			auth: AuthData::from_single("test-api-key"),
+			endpoint: OpenAIRespAdapter::default_endpoint(AdapterKind::OpenAIResp),
+		}
+	}
+
+	fn request_payload(chat_options: &ChatOptions) -> Value {
+		let chat_req = ChatRequest::new(vec![ChatMessage::user("Why is the sky blue?")]);
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(chat_options));
+
+		OpenAIRespAdapter::to_web_request_data(test_service_target(), ServiceType::ChatStream, chat_req, options_set)
+			.expect("Should serialize successfully")
+			.payload
+	}
+
+	#[test]
+	fn test_reasoning_capture_does_not_request_encrypted_reasoning_content() {
+		let chat_options = ChatOptions::default()
+			.with_reasoning_effort(ReasoningEffort::Low)
+			.with_capture_reasoning_content(true);
+
+		let payload = request_payload(&chat_options);
+
+		assert_eq!(payload.pointer("/reasoning/summary"), Some(&json!("detailed")));
+		assert_eq!(payload.get("include"), None);
+	}
+
+	#[test]
+	fn test_encrypted_reasoning_capture_requests_encrypted_reasoning_content() {
+		let chat_options = ChatOptions::default()
+			.with_reasoning_effort(ReasoningEffort::Low)
+			.with_capture_reasoning_content(true)
+			.with_capture_encrypted_reasoning_content(true);
+
+		let payload = request_payload(&chat_options);
+
+		assert_eq!(payload.get("include"), Some(&json!(["reasoning.encrypted_content"])));
+	}
+
+	#[test]
+	fn test_message_input_items_include_message_type() {
+		let model_iden = ModelIden::new(AdapterKind::OpenAIResp, "gpt-5-codex");
+
+		let chat_req = ChatRequest::default()
+			.with_system("You are a helpful assistant.")
+			.append_message(ChatMessage::system("Prefer concise answers."))
+			.append_message(ChatMessage::user("What's the weather?"))
+			.append_message(ChatMessage::assistant("The weather is sunny."));
+
+		let parts = OpenAIRespAdapter::into_openai_request_parts(&model_iden, chat_req, None)
+			.expect("Should serialize successfully");
+
+		for item in parts.input_items.iter().filter(|item| item.get("role").is_some()) {
+			assert_eq!(
+				item.get("type").and_then(|type_value| type_value.as_str()),
+				Some("message"),
+				"Message input item should include type=message: {item:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn test_custom_web_search_tool_is_not_rewritten_as_builtin() {
+		let tool = Tool::new("web_search").with_schema(json!({
+			"type": "object",
+			"properties": {
+				"query": { "type": "string" }
+			},
+			"required": ["query"]
+		}));
+
+		let value = OpenAIRespAdapter::tool_to_openai_tool(tool).expect("Should serialize successfully");
+
+		assert_eq!(
+			value,
+			json!({
+				"type": "function",
+				"name": "web_search",
+				"description": null,
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"query": { "type": "string" }
+					},
+					"required": ["query"]
+				},
+				"strict": false
+			})
+		);
+	}
+
+	#[test]
+	fn test_default_request_with_custom_web_search_tool_is_not_rewritten_as_builtin() {
+		let chat_req = ChatRequest::from_user("Search for project docs").append_tool(
+			Tool::new("web_search")
+				.with_description("Search internal project docs")
+				.with_schema(json!({
+					"type": "object",
+					"properties": {
+						"query": { "type": "string" }
+					},
+					"required": ["query"]
+				})),
+		);
+
+		let web_req = OpenAIRespAdapter::to_web_request_data(
+			test_service_target(),
+			ServiceType::Chat,
+			chat_req,
+			ChatOptionsSet::default(),
+		)
+		.expect("Should serialize successfully");
+
+		assert_eq!(
+			web_req.payload.pointer("/tools/0"),
+			Some(&json!({
+				"type": "function",
+				"name": "web_search",
+				"description": "Search internal project docs",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"query": { "type": "string" }
+					},
+					"required": ["query"]
+				},
+				"strict": false
+			}))
+		);
+	}
+
+	#[test]
+	fn test_builtin_web_search_tool_uses_openai_builtin() {
+		let value =
+			OpenAIRespAdapter::tool_to_openai_tool(Tool::new_web_search()).expect("Should serialize successfully");
+
+		assert_eq!(value, json!({"type": "web_search"}));
+	}
 
 	#[test]
 	fn test_cache_control_without_eligible_content_does_not_fail_response_request() {

@@ -119,6 +119,12 @@ impl Adapter for GeminiIxAdapter {
 
 	fn get_service_url(_model: &ModelIden, service_type: ServiceType, endpoint: Endpoint) -> Result<String> {
 		match service_type {
+			ServiceType::Image => {
+				return Err(Error::AdapterNotSupported {
+					adapter_kind: AdapterKind::GeminiIx,
+					feature: "image generation".into(),
+				});
+			}
 			ServiceType::Chat | ServiceType::ChatStream => {
 				let base_url = endpoint.base_url();
 				let base_url = reqwest::Url::parse(base_url)
@@ -408,6 +414,7 @@ impl GeminiIxAdapter {
 							ContentPart::ToolCall(_)
 							| ContentPart::ThoughtSignature(_)
 							| ContentPart::ReasoningContent(_)
+							| ContentPart::ReasoningItem(_)
 							| ContentPart::Custom(_) => (),
 						}
 					}
@@ -459,6 +466,7 @@ impl GeminiIxAdapter {
 							}
 							ContentPart::ReasoningContent(_)
 							| ContentPart::ToolResponse(_)
+							| ContentPart::ReasoningItem(_)
 							| ContentPart::Custom(_) => (),
 						}
 					}

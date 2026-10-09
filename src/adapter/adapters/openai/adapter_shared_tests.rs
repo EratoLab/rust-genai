@@ -595,3 +595,77 @@ fn payload(
 }
 
 // endregion: --- Support
+
+#[test]
+fn test_fork_image_generation_and_response() -> Result<()> {
+	use crate::adapter::{Adapter, AdapterDispatcher};
+	use crate::chat::{BinarySource, ImageRequest};
+	use crate::webc::WebResponse;
+	let model = ModelIden::new(AdapterKind::OpenAI, "dall-e-3");
+	let target = ServiceTarget {
+		model: model.clone(),
+		auth: AuthData::from_single("test"),
+		endpoint: Endpoint::from_static("https://example.test/deployment/?api-version=test"),
+	};
+	let request = ImageRequest::from_prompt("a tree")
+		.with_n(1)
+		.with_size("1024x1024")
+		.with_quality("hd")
+		.with_style("natural")
+		.with_response_format("b64_json");
+	let wire = AdapterDispatcher::to_image_request_data(target, request, ChatOptionsSet::default())?;
+	assert_eq!(
+		wire.url,
+		"https://example.test/deployment/images/generations?api-version=test"
+	);
+	assert_eq!(
+		wire.payload,
+		json!({"model":"dall-e-3", "prompt":"a tree", "n":1, "size":"1024x1024", "quality":"hd", "style":"natural", "response_format":"b64_json"})
+	);
+	let body = json!({"data":[{"url":"https://example.test/image.png"},{"b64_json":"aW1hZ2U="}]});
+	let options = ChatOptions::default().with_capture_raw_body(true);
+	let response = OpenAIAdapter::to_image_response(
+		model,
+		WebResponse {
+			body: body.clone(),
+			status: reqwest::StatusCode::OK,
+		},
+		ChatOptionsSet::default().with_chat_options(Some(&options)),
+	)?;
+	assert_eq!(response.images.len(), 2);
+	assert!(
+		matches!(&response.images[0], ContentPart::Binary(binary) if matches!(binary.source, BinarySource::Url(_)))
+	);
+	assert!(
+		matches!(&response.images[1], ContentPart::Binary(binary) if matches!(binary.source, BinarySource::Base64(_)))
+	);
+	assert_eq!(response.captured_raw_body, Some(body));
+	Ok(())
+}
+
+#[test]
+fn test_fork_optional_strict_and_o_series_token_limit() -> Result<()> {
+	for strict in [None, Some(false), Some(true)] {
+		let target = ServiceTarget {
+			model: ModelIden::new(AdapterKind::OpenAI, "o3"),
+			auth: AuthData::from_single("test"),
+			endpoint: Endpoint::from_static("https://example.test/"),
+		};
+		let request = ChatRequest::from_user("hello").with_tools(vec![Tool::new("lookup").with_strict(strict)]);
+		let options = ChatOptions::default().with_max_tokens(123);
+		let wire = OpenAIAdapter::util_to_web_request_data(
+			target,
+			crate::adapter::ServiceType::Chat,
+			request,
+			ChatOptionsSet::default().with_chat_options(Some(&options)),
+			None,
+		)?;
+		assert_eq!(
+			wire.payload.pointer("/tools/0/function/strict"),
+			strict.map(Value::Bool).as_ref()
+		);
+		assert_eq!(wire.payload["max_completion_tokens"], 123);
+		assert!(wire.payload.get("max_tokens").is_none());
+	}
+	Ok(())
+}

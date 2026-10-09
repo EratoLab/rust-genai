@@ -1,7 +1,7 @@
 use super::macros::dispatch_adapter;
 use crate::ModelIden;
 use crate::adapter::{Adapter, AdapterKind, ServiceType, WebRequestData};
-use crate::chat::{ChatOptionsSet, ChatRequest, ChatResponse, ChatStreamResponse};
+use crate::chat::{ChatOptionsSet, ChatRequest, ChatResponse, ChatStreamResponse, ImageRequest, ImageResponse};
 use crate::embed::{EmbedOptionsSet, EmbedRequest, EmbedResponse};
 use crate::resolver::{AuthData, Endpoint};
 use crate::webc::StreamRequest as RequestBuilder;
@@ -89,6 +89,27 @@ impl AdapterDispatcher {
 		dispatch_adapter!(
 			adapter_kind,
 			A::to_embed_response(model_iden, web_response, options_set)
+		)
+	}
+
+	pub fn to_image_request_data(
+		target: ServiceTarget,
+		image_req: ImageRequest,
+		options_set: ChatOptionsSet<'_, '_>,
+	) -> Result<WebRequestData> {
+		let adapter_kind = target.model.adapter_kind;
+		dispatch_adapter!(adapter_kind, A::to_image_request_data(target, image_req, options_set))
+	}
+
+	pub fn to_image_response(
+		model_iden: ModelIden,
+		web_response: WebResponse,
+		options_set: ChatOptionsSet<'_, '_>,
+	) -> Result<ImageResponse> {
+		let adapter_kind = model_iden.adapter_kind;
+		dispatch_adapter!(
+			adapter_kind,
+			A::to_image_response(model_iden, web_response, options_set)
 		)
 	}
 }

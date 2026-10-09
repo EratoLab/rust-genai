@@ -251,6 +251,7 @@ impl AnthropicAdapter {
 								}
 								ContentPart::ThoughtSignature(_) => {}
 								ContentPart::ReasoningContent(_) => {}
+								ContentPart::ReasoningItem(_) => {}
 								ContentPart::Custom(custom_part) => values.push(custom_part.data),
 							}
 						}
@@ -342,6 +343,7 @@ impl AnthropicAdapter {
 							ContentPart::Binary(_) => {}
 							ContentPart::ToolResponse(_) => {}
 							ContentPart::ThoughtSignature(_) | ContentPart::ReasoningContent(_) => {}
+							ContentPart::ReasoningItem(_) => {}
 							ContentPart::Custom(custom_part) => values.push(custom_part.data),
 						}
 					}
@@ -374,6 +376,7 @@ impl AnthropicAdapter {
 									"tool_use_id": tool_response.call_id,
 								}));
 							}
+							ContentPart::ReasoningItem(_) => {}
 							ContentPart::Custom(custom_part) => values.push(custom_part.data),
 							_ => {}
 						}
@@ -733,6 +736,7 @@ impl AnthropicAdapter {
 			..
 		} = tool;
 
+		let builtin_web_search = matches!(&name, ToolName::WebSearch);
 		let name = match name {
 			ToolName::WebSearch => "web_search".to_string(),
 			ToolName::Custom(name) => name,
@@ -743,7 +747,7 @@ impl AnthropicAdapter {
 		// -- Add type for builtin tool
 		#[allow(clippy::single_match)] // will have more
 		match name.as_str() {
-			"web_search" => {
+			"web_search" if builtin_web_search => {
 				tool_value.x_insert("type", "web_search_20250305")?;
 			}
 			_ => (),

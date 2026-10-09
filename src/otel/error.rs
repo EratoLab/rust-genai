@@ -17,6 +17,7 @@ pub fn error_type(error: &Error) -> String {
 		Error::HttpError { status, .. } => status.as_u16().to_string(),
 
 		// -- Input / request shaping
+		Error::ServiceTypeNotSupported { .. } => "service_type_not_supported".to_string(),
 		Error::ChatReqHasNoMessages { .. } => "chat_req_has_no_messages".to_string(),
 		Error::LastChatMessageIsNotUser { .. } => "last_chat_message_is_not_user".to_string(),
 		Error::MessageRoleNotSupported { .. } => "message_role_not_supported".to_string(),

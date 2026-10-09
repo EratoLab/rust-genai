@@ -120,7 +120,8 @@ fn test_anthropic_non_strict_tool_schema_is_untouched() {
 		"type": "object",
 		"properties": {"optional_limit": {"type": "integer", "default": 10}}
 	});
-	let req = ChatRequest::from_user("hi").with_tools(vec![Tool::new("search").with_schema(schema.clone())]);
+	let req = ChatRequest::from_user("hi")
+		.with_tools(vec![Tool::new("search").with_strict(None).with_schema(schema.clone())]);
 	let target = ServiceTarget {
 		endpoint: AnthropicAdapter::default_endpoint(AdapterKind::Anthropic),
 		auth: AuthData::from_single("test-key"),
@@ -979,4 +980,43 @@ fn test_non_stream_usage_zero_thinking_tokens_is_none() -> Result<()> {
 	assert_eq!(response.usage.completion_tokens, Some(5));
 
 	Ok(())
+}
+
+#[test]
+fn test_custom_web_search_tool_is_not_rewritten_as_builtin() {
+	let tool = Tool::new("web_search")
+		.with_strict(None)
+		.with_description("Search through local indexes")
+		.with_schema(json!({
+			"type": "object",
+			"properties": {
+				"query": { "type": "string" }
+			},
+			"required": ["query"]
+		}));
+
+	let value = AnthropicAdapter::tool_to_anthropic_tool(tool).expect("Should serialize successfully");
+
+	assert_eq!(
+		value,
+		json!({
+			"name": "web_search",
+			"input_schema": {
+				"type": "object",
+				"properties": {
+					"query": { "type": "string" }
+				},
+				"required": ["query"]
+			},
+			"description": "Search through local indexes"
+		})
+	);
+}
+
+#[test]
+fn test_builtin_web_search_tool_uses_anthropic_builtin() {
+	let value =
+		AnthropicAdapter::tool_to_anthropic_tool(Tool::new_web_search()).expect("Should serialize successfully");
+
+	assert_eq!(value, json!({"name": "web_search", "type": "web_search_20250305"}));
 }
