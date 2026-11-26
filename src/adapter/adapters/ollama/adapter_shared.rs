@@ -49,7 +49,7 @@ impl OllamaAdapter {
 		// `prompt_eval_cached_count` is the subset of the prompt tokens served
 		// from the KV cache; `prompt_eval_count` remains the full input count.
 		// Ref: https://docs.ollama.com/api/usage
-		let cached_tokens = body.x_take::<i32>("prompt_eval_cached_count").ok().filter(|v| *v > 0);
+		let cached_tokens = body.x_take::<i32>("prompt_eval_cached_count").ok().filter(|v| *v >= 0);
 		let completion_tokens = body.x_take::<i32>("eval_count").ok();
 		let total_tokens = match (prompt_tokens, completion_tokens) {
 			(Some(p), Some(c)) => Some(p + c),
@@ -233,9 +233,8 @@ mod tests {
 	}
 
 	#[test]
-	fn test_into_usage_zero_cached_tokens_yields_no_details() {
+	fn test_into_usage_preserves_zero_cached_tokens() {
 		// -- Setup & Fixtures
-		// A cached count of 0 is normalized away (zero-as-none), like other adapters.
 		let mut body = json!({
 			"model": "qwen3",
 			"done": true,
@@ -249,9 +248,9 @@ mod tests {
 
 		// -- Check
 		assert_eq!(usage.prompt_tokens, Some(21));
-		assert!(
-			usage.prompt_tokens_details.is_none(),
-			"cached count 0 must not produce details"
+		assert_eq!(
+			usage.prompt_tokens_details.and_then(|details| details.cached_tokens),
+			Some(0)
 		);
 	}
 }

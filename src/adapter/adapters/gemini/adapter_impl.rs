@@ -1079,6 +1079,19 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn test_gemini_usage_preserves_zero_cached_tokens() {
+		let usage = GeminiAdapter::into_usage(json!({
+			"promptTokenCount": 10,
+			"cachedContentTokenCount": 0
+		}));
+		assert_eq!(usage.prompt_tokens, Some(10));
+		assert_eq!(
+			usage.prompt_tokens_details.and_then(|details| details.cached_tokens),
+			Some(0)
+		);
+	}
+
 	/// Tool-use tokens with no `promptTokenCount` at all still have to count — dropping
 	/// them would report a call with thousands of billable input tokens as having none.
 	#[test]

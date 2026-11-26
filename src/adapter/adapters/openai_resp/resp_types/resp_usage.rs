@@ -48,7 +48,7 @@ pub struct InputTokensDetails {
 	#[serde(default, deserialize_with = "crate::support::zero_as_none")]
 	pub cache_write_tokens: Option<i32>,
 	/// Anthropic: `cache_read_input_tokens`.
-	#[serde(default, deserialize_with = "crate::support::zero_as_none")]
+	#[serde(default)]
 	pub cached_tokens: Option<i32>,
 	#[serde(default, deserialize_with = "crate::support::zero_as_none")]
 	pub audio_tokens: Option<i32>,
@@ -129,6 +129,23 @@ mod tests {
 	use super::RespUsage;
 	use crate::chat::Usage;
 	use serde_json::json;
+
+	#[test]
+	fn test_resp_usage_preserves_zero_cached_tokens_and_absence() -> Result<(), serde_json::Error> {
+		for cached in [None, Some(0), Some(5)] {
+			let mut usage = json!({"input_tokens": 10});
+			if let Some(cached) = cached {
+				usage["input_tokens_details"] = json!({"cached_tokens": cached});
+			}
+			let usage: Usage = serde_json::from_value::<RespUsage>(usage)?.into();
+			assert_eq!(usage.prompt_tokens, Some(10));
+			assert_eq!(
+				usage.prompt_tokens_details.and_then(|details| details.cached_tokens),
+				cached
+			);
+		}
+		Ok(())
+	}
 
 	#[test]
 	fn test_resp_usage_deserializes_openai_cache_write_tokens() -> Result<(), serde_json::Error> {

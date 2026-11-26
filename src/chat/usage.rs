@@ -3,7 +3,7 @@ use serde_with::skip_serializing_none;
 
 /// Normalized token usage across providers (OpenAI-compatible).
 ///
-/// - Deserialization treats 0 as None for cross-provider consistency. OpenAI often returns 0 for non-applicable counters.
+/// - Some detail counts treat 0 as None. Cache reads preserve 0 when explicitly reported.
 ///
 /// - `prompt_tokens` and `completion_tokens` are the total input/output tokens. The corresponding `*_details` carry provider-specific breakdowns.
 ///
@@ -69,7 +69,7 @@ pub struct PromptTokensDetails {
 	/// Only populated when the provider returns TTL-specific breakdown.
 	pub cache_creation_details: Option<CacheCreationDetails>,
 	/// Anthropic: `cache_read_input_tokens`.
-	#[serde(default, deserialize_with = "crate::support::zero_as_none")]
+	#[serde(default)]
 	pub cached_tokens: Option<i32>,
 	#[serde(default, deserialize_with = "crate::support::zero_as_none")]
 	pub audio_tokens: Option<i32>,

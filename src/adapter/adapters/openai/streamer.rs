@@ -468,6 +468,24 @@ mod tests {
 	}
 
 	#[test]
+	fn test_openai_usage_tail_preserves_zero_cached_tokens_and_absence() {
+		for cached in [None, Some(0), Some(5)] {
+			let mut frame = serde_json::json!({"usage": {"prompt_tokens": 10}});
+			if let Some(cached) = cached {
+				frame["usage"]["prompt_tokens_details"] = serde_json::json!({"cached_tokens": cached});
+			}
+			let mut usage = None;
+			capture_usage_tail(&mut usage, &mut frame, AdapterKind::OpenAI, true);
+			let usage = usage.expect("usage should be captured");
+			assert_eq!(usage.prompt_tokens, Some(10));
+			assert_eq!(
+				usage.prompt_tokens_details.and_then(|details| details.cached_tokens),
+				cached
+			);
+		}
+	}
+
+	#[test]
 	fn test_take_stream_error_reads_openai_error_payload() {
 		let mut message_data = serde_json::json!({
 			"error": {

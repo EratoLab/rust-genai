@@ -139,7 +139,7 @@ impl<S> OllamaStreamer<S> {
 				// `prompt_eval_cached_count` is the subset of the prompt tokens read
 				// from the KV cache; `prompt_eval_count` is the full input count.
 				// Ref: https://docs.ollama.com/api/usage
-				let cached_tokens = data.x_get::<i32>("/prompt_eval_cached_count").ok().filter(|v| *v > 0);
+				let cached_tokens = data.x_get::<i32>("/prompt_eval_cached_count").ok().filter(|v| *v >= 0);
 				let completion_tokens = data.x_get::<i32>("/eval_count").ok();
 				let total_tokens = match (prompt_tokens, completion_tokens) {
 					(Some(p), Some(c)) => Some(p + c),
@@ -443,6 +443,29 @@ mod tests {
 		);
 		assert_eq!(usage.total_tokens, Some(30));
 
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn test_stream_preserves_zero_cached_tokens_and_absence() -> Result<()> {
+		let options = ChatOptions::default().with_capture_usage(true);
+		for cached in [None, Some(0), Some(6)] {
+			let options_set = ChatOptionsSet::default().with_chat_options(Some(&options));
+			let mut line = json!({"done": true, "prompt_eval_count": 10, "eval_count": 20});
+			if let Some(cached) = cached {
+				line["prompt_eval_cached_count"] = json!(cached);
+			}
+			let events = support_collect_events(support_streamer(vec![line.to_string()], options_set)).await?;
+			let Some(InterStreamEvent::End(end)) = events.last() else {
+				panic!("expected End as last event");
+			};
+			let usage = end.captured_usage.as_ref().expect("usage should be captured");
+			assert_eq!(usage.prompt_tokens, Some(10));
+			assert_eq!(
+				usage.prompt_tokens_details.as_ref().and_then(|details| details.cached_tokens),
+				cached
+			);
+		}
 		Ok(())
 	}
 
