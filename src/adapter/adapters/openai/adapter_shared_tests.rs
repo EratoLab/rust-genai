@@ -236,6 +236,39 @@ fn test_reasoning_details_echoed_verbatim_on_assistant_message() -> Result<()> {
 	Ok(())
 }
 
+/// Strict OpenAI-compatible providers refuse an unknown `reasoning_details` field (Groq with a
+/// 400, Mistral with a 422), so a conversation moving away from the gateway that made the blocks
+/// drops them. Blocks captured on this adapter, or with no origin on them, still go back.
+#[test]
+fn test_reasoning_details_from_another_adapter_are_not_echoed() -> Result<()> {
+	// -- Setup & Fixtures
+	let block = |text: &str| json!({"type": "reasoning.text", "text": text, "index": 0});
+	let open_router = ModelIden::new(AdapterKind::OpenRouter, "anthropic/claude-sonnet-4");
+	let chat_req = || {
+		ChatRequest::new(vec![
+			ChatMessage::user("Hi"),
+			ChatMessage::assistant(MessageContent::from_parts(vec![
+				ContentPart::from_custom(block("stamped"), Some(open_router.clone())),
+				ContentPart::from_custom(block("no origin"), None),
+				ContentPart::Text("Done.".to_string()),
+			])),
+		])
+	};
+
+	// -- Exec
+	let to_groq = OpenAIAdapter::into_openai_request_parts(&ModelIden::new(AdapterKind::Groq, "m"), chat_req(), None)?;
+	let to_gateway = OpenAIAdapter::into_openai_request_parts(&open_router, chat_req(), None)?;
+
+	// -- Check
+	assert_eq!(to_groq.messages[1]["reasoning_details"], json!([block("no origin")]));
+	assert_eq!(
+		to_gateway.messages[1]["reasoning_details"],
+		json!([block("stamped"), block("no origin")])
+	);
+
+	Ok(())
+}
+
 /// A `Custom` part that is not a reasoning block stays ignored on this wire,
 /// as before: only entries whose `type` starts with `reasoning.` are echoed.
 #[test]
@@ -558,6 +591,41 @@ fn test_managed_body_thinking_uses_model_name_derived_effort() -> Result<()> {
 
 // endregion: --- Managed Thinking
 
+// region:    --- Max Tokens Key
+
+#[test]
+fn test_max_tokens_key_by_model() -> Result<()> {
+	// -- Setup & Fixtures
+	let options = ChatOptions::default().with_max_tokens(256);
+	// (model name, expects "max_completion_tokens")
+	let cases = [
+		("gpt-4o", false),
+		("gpt-5.6", true),
+		("gpt-6", true),
+		("gpt-6-luna", true),
+		("o3-mini", true),
+	];
+
+	for (model_name, expects_completion_key) in cases {
+		// -- Exec
+		let options_set = ChatOptionsSet::default().with_chat_options(Some(&options));
+		let payload = payload(model_name, options_set, None)?;
+
+		// -- Check
+		if expects_completion_key {
+			assert_eq!(payload["max_completion_tokens"], 256, "model: {model_name}");
+			assert!(payload.get("max_tokens").is_none(), "model: {model_name}");
+		} else {
+			assert_eq!(payload["max_tokens"], 256, "model: {model_name}");
+			assert!(payload.get("max_completion_tokens").is_none(), "model: {model_name}");
+		}
+	}
+
+	Ok(())
+}
+
+// endregion: --- Max Tokens Key
+
 // region:    --- Support
 
 fn test_model() -> ModelIden {
@@ -668,4 +736,51 @@ fn test_fork_optional_strict_and_o_series_token_limit() -> Result<()> {
 		assert!(wire.payload.get("max_tokens").is_none());
 	}
 	Ok(())
+}
+
+fn chat_payload(model: &str, options: ChatOptions) -> Value {
+	let target = ServiceTarget {
+		model: ModelIden::new(AdapterKind::OpenAI, model),
+		auth: AuthData::from_single("test-key"),
+		endpoint: Endpoint::from_static("https://api.openai.com/v1/"),
+	};
+	let options_set = ChatOptionsSet::default().with_chat_options(Some(&options));
+	OpenAIAdapter::util_to_web_request_data(
+		target,
+		crate::adapter::ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		options_set,
+		None,
+	)
+	.expect("payload should build")
+	.payload
+}
+
+/// Reasoning models answer `temperature`, `top_p` and `stop` with an HTTP 400.
+#[test]
+fn test_openai_reasoning_models_omit_sampling_params_and_stop() {
+	for model in ["o1", "o3", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini", "gpt-5-nano"] {
+		let options = ChatOptions::default()
+			.with_temperature(0.5)
+			.with_top_p(0.9)
+			.with_stop_sequences(vec!["END".to_string()]);
+		let payload = chat_payload(model, options);
+		assert!(payload.get("temperature").is_none(), "temperature sent to {model}");
+		assert!(payload.get("top_p").is_none(), "top_p sent to {model}");
+		assert!(payload.get("stop").is_none(), "stop sent to {model}");
+	}
+}
+
+#[test]
+fn test_openai_non_reasoning_models_keep_sampling_params_and_stop() {
+	for model in ["gpt-4o", "gpt-4.1", "gpt-5-chat-latest", "gpt-5.6", "gpt-6-luna", "gpt-6-astra"] {
+		let options = ChatOptions::default()
+			.with_temperature(0.5)
+			.with_top_p(0.9)
+			.with_stop_sequences(vec!["END".to_string()]);
+		let payload = chat_payload(model, options);
+		assert_eq!(payload["temperature"], 0.5, "temperature for {model}");
+		assert_eq!(payload["top_p"], 0.9, "top_p for {model}");
+		assert_eq!(payload["stop"], json!(["END"]), "stop for {model}");
+	}
 }

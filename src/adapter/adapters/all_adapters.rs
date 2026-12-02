@@ -220,6 +220,81 @@ impl_pass_through_adapter!(
 	delegate: OpenAIAdapter,
 );
 
+// -- Heabsy
+pub struct HeabsyAdapter;
+impl_pass_through_adapter!(
+	name: HeabsyAdapter,
+	kind: AdapterKind::Heabsy,
+	key_env: Some("HEABSY_API_KEY"),
+	endpoint: "https://api.heabsy.com/v1/",
+	delegate: OpenAIAdapter,
+	unsupported: [embeddings],
+);
+
+// -- Runcrate
+pub struct RuncrateAdapter;
+impl_pass_through_adapter!(
+	name: RuncrateAdapter,
+	kind: AdapterKind::Runcrate,
+	key_env: Some("RUNCRATE_API_KEY"),
+	endpoint: "https://api.runcrate.ai/v1/",
+	delegate: OpenAIAdapter,
+);
+
+// -- CloudGPU
+pub struct CloudGpuAdapter;
+impl_pass_through_adapter!(
+	name: CloudGpuAdapter,
+	kind: AdapterKind::CloudGpu,
+	key_env: Some("CLOUDGPU_API_KEY"),
+	endpoint: "https://cloudgpu.app/v1/",
+	delegate: OpenAIAdapter,
+	unsupported: [embeddings],
+);
+
+// -- cheapaimodel
+pub struct CheapaimodelAdapter;
+impl_pass_through_adapter!(
+	name: CheapaimodelAdapter,
+	kind: AdapterKind::Cheapaimodel,
+	key_env: Some("CHEAPAIMODEL_API_KEY"),
+	endpoint: "https://api.cheapaimodel.ai/v1/",
+	delegate: OpenAIAdapter,
+	unsupported: [embeddings],
+);
+
+// -- Standard Compute
+pub struct StandardComputeAdapter;
+impl_pass_through_adapter!(
+	name: StandardComputeAdapter,
+	kind: AdapterKind::StandardCompute,
+	key_env: Some("STANDARDCOMPUTE_API_KEY"),
+	endpoint: "https://api.stdcmpt.com/v1/",
+	delegate: OpenAIAdapter,
+	unsupported: [embeddings],
+);
+
+// -- UberLLM
+pub struct UberLlmAdapter;
+impl_pass_through_adapter!(
+	name: UberLlmAdapter,
+	kind: AdapterKind::UberLlm,
+	key_env: Some("UBERLLM_API_KEY"),
+	endpoint: "https://api.uberllm.dev/v1/",
+	delegate: OpenAIAdapter,
+	unsupported: [embeddings],
+);
+
+// -- LLMTR
+pub struct LlmtrAdapter;
+impl_pass_through_adapter!(
+	name: LlmtrAdapter,
+	kind: AdapterKind::Llmtr,
+	key_env: Some("LLMTR_API_KEY"),
+	endpoint: "https://llmtr.com/v1/",
+	delegate: OpenAIAdapter,
+);
+
 // -- TogetherAdapter
 pub struct TogetherAdapter;
 impl_pass_through_adapter!(

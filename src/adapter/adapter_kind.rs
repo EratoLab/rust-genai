@@ -25,7 +25,7 @@ pub enum AdapterKind {
 
 	/// Gemini Interactions API.
 	///
-	/// Opt-in only: reachable via the `gemini_ix::` namespace (or `gemini_interactions::`).
+	/// Reachable via the `gemini_ix::` namespace (or `gemini_interactions::`), and the default adapter for `gemini-4` models.
 	GeminiIx,
 
 	/// Anthopric native protocol as well
@@ -92,7 +92,7 @@ pub enum AdapterKind {
 	Omlx,
 
 	/// Google Vertex AI (Model Garden). Supports Gemini and Claude models via publishers/google and publishers/anthropic.
-	/// Uses namespace routing: `vertex::gemini-2.5-flash`, `vertex::claude-sonnet-4-6`
+	/// Uses namespace routing: `vertex::gemini-3.8-flash`, `vertex::claude-sonnet-4-6`
 	Vertex,
 
 	/// GitHub Models inference API (multi-publisher gateway for OpenAI, Anthropic, and Google models).
@@ -135,6 +135,41 @@ pub enum AdapterKind {
 	/// Examples: `api_route::gpt-6.1-sol`, `api_route::claude-fable-5-1`.
 	/// Uses `API_ROUTE_API_KEY`.
 	ApiRoute,
+
+	/// Heabsy: OpenAI-compatible inference API for open models, selected via the `heabsy::` namespace.
+	/// Example: `heabsy::qwen38`. Website: <https://heabsy.com/platform>.
+	/// Uses `HEABSY_API_KEY`. Embeddings are not supported.
+	Heabsy,
+
+	/// Runcrate: OpenAI-compatible inference API for open models, selected via the `runcrate::` namespace.
+	/// Example: `runcrate::deepseek-ai/DeepSeek-V4.1-Flash`. Website: <https://www.runcrate.ai>.
+	/// Uses `RUNCRATE_API_KEY`.
+	Runcrate,
+
+	/// CloudGPU: OpenAI-compatible inference API for open models, selected via the `cloudgpu::` namespace.
+	/// Example: `cloudgpu::deepseek-v4.1-flash`. Website: <https://cloudgpu.app>.
+	/// Uses `CLOUDGPU_API_KEY`. Embeddings are not supported.
+	CloudGpu,
+
+	/// cheapaimodel: OpenAI-compatible gateway for open-weight models, selected via the `cheapaimodel::` namespace.
+	/// Example: `cheapaimodel::deepseek-v4-1-flash`. Website: <https://cheapaimodel.ai>.
+	/// Uses `CHEAPAIMODEL_API_KEY`. Embeddings are not supported.
+	Cheapaimodel,
+
+	/// Standard Compute: OpenAI-compatible routing gateway, selected via the `standardcompute::` namespace.
+	/// Example: `standardcompute::StandardCompute` (routed) or a pinned id such as `standardcompute::deepseek/deepseek-v4-pro`.
+	/// Website: <https://standardcompute.com>. Uses `STANDARDCOMPUTE_API_KEY`. Embeddings are not supported.
+	StandardCompute,
+
+	/// UberLLM: OpenAI-compatible gateway for models from many labs, selected via the `uberllm::` namespace.
+	/// Example: `uberllm::deepseek/deepseek-v4-flash`. Website: <https://uberllm.dev>.
+	/// Uses `UBERLLM_API_KEY`. Embeddings are not supported.
+	UberLlm,
+
+	/// LLMTR: OpenAI-compatible gateway for models from many labs, selected via the `llmtr::` namespace.
+	/// Example: `llmtr::qwen/qwen3.8-27b-free`. Website: <https://llmtr.com>.
+	/// Uses `LLMTR_API_KEY`.
+	Llmtr,
 
 	/// For MiniMax (Anthropic-compatible protocol)
 	MiniMax,
@@ -185,6 +220,13 @@ adapter_kind_str_maps! {
 	AtlasCloud         => "AtlasCloud",         "atlascloud",          adapters::all_adapters::AtlasCloudAdapter;
 	Requesty           => "Requesty",           "requesty",            adapters::all_adapters::RequestyAdapter;
 	ApiRoute           => "ApiRoute",           "api_route",           adapters::all_adapters::ApiRouteAdapter;
+	Heabsy             => "Heabsy",             "heabsy",              adapters::all_adapters::HeabsyAdapter;
+	Runcrate           => "Runcrate",           "runcrate",            adapters::all_adapters::RuncrateAdapter;
+	CloudGpu           => "CloudGpu",           "cloudgpu",            adapters::all_adapters::CloudGpuAdapter;
+	Cheapaimodel       => "Cheapaimodel",       "cheapaimodel",        adapters::all_adapters::CheapaimodelAdapter;
+	StandardCompute    => "StandardCompute",    "standardcompute",     adapters::all_adapters::StandardComputeAdapter;
+	UberLlm            => "UberLlm",            "uberllm",             adapters::all_adapters::UberLlmAdapter;
+	Llmtr              => "Llmtr",              "llmtr",               adapters::all_adapters::LlmtrAdapter;
 	MiniMax            => "MiniMax",            "minimax",             adapters::all_adapters::MiniMaxAdapter;
 }
 
@@ -206,12 +248,13 @@ impl AdapterKind {
 	///  - Zhipu      - starts_with "glm"
 	///  - Cohere     - starts_with "command"
 	///  - Ollama     - For anything else
+	///  - GeminiIx   - starts_with "gemini-4"
 	///
 	/// Other Some adapters have to have model name namespaced to be used,
 	/// - e.g., for together.ai `together::meta-llama/Llama-3-8b-chat-hf`
 	/// - e.g., for nebius with `nebius::Qwen/Qwen3-235B-A22B`
 	/// - e.g., for ZAI coding plan with `zai_coding::glm-4.6`
-	/// - e.g., for vertex with `vertex::gemini-2.5-flash` or `vertex::claude-sonnet-4-6`
+	/// - e.g., for vertex with `vertex::gemini-3.8-flash` or `vertex::claude-sonnet-4-6`
 	///
 	/// And all adapters can be force namspaced as well.
 	///
@@ -242,6 +285,8 @@ impl AdapterKind {
 			} else {
 				Ok(Self::OpenAI)
 			}
+		} else if model.starts_with("gemini-4") {
+			Ok(Self::GeminiIx)
 		} else if model.starts_with("gemini") {
 			Ok(Self::Gemini)
 		} else if model.starts_with("claude") {
@@ -373,6 +418,31 @@ mod tests {
 
 		Ok(())
 	}
-}
 
-// endregion: --- Tests
+	#[test]
+	fn test_adapter_kind_from_model_gemini_4_routes_to_gemini_ix() -> Result<()> {
+		// -- Exec & Check
+		assert_eq!(AdapterKind::from_model("gemini-4-argon")?, AdapterKind::GeminiIx);
+		assert_eq!(AdapterKind::from_model("gemini-4-argon")?, AdapterKind::GeminiIx);
+		assert_eq!(AdapterKind::from_model("gemini-4-carbon")?, AdapterKind::GeminiIx);
+		assert_eq!(
+			AdapterKind::from_model("gemini-4-argon-2026-01-01")?,
+			AdapterKind::GeminiIx
+		);
+		assert_eq!(AdapterKind::from_model("gemini-4-flash")?, AdapterKind::GeminiIx);
+		assert_eq!(AdapterKind::from_model("gemini-4")?, AdapterKind::GeminiIx);
+
+		// Older generations still route to the native Gemini adapter
+		assert_eq!(AdapterKind::from_model("gemini-3-flash-preview")?, AdapterKind::Gemini);
+		assert_eq!(AdapterKind::from_model("gemini-2.5-pro")?, AdapterKind::Gemini);
+
+		// Explicit namespaces still win over the model prefix mapping
+		assert_eq!(AdapterKind::from_model("gemini::gemini-4-flash")?, AdapterKind::Gemini);
+		assert_eq!(
+			AdapterKind::from_model("gemini_ix::gemini-4-flash")?,
+			AdapterKind::GeminiIx
+		);
+
+		Ok(())
+	}
+}

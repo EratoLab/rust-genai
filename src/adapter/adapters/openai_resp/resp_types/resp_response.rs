@@ -21,6 +21,9 @@ pub struct RespResponse {
 	#[serde(default = "default_response_status")]
 	pub status: String,
 
+	/// Why the response is `incomplete`: `{reason: "max_output_tokens" | "content_filter"}`.
+	pub incomplete_details: Option<Value>,
+
 	/// {code: String, message: string}
 	pub error: Option<Value>,
 
@@ -67,5 +70,22 @@ mod tests {
 
 		assert_eq!(response.status, "completed");
 		assert_eq!(response.output.len(), 1);
+	}
+}
+
+impl RespResponse {
+	/// The provider stop reason: for an `incomplete` response, the reason it was cut short
+	/// (`max_output_tokens`, `content_filter`) when given, otherwise the response status.
+	pub fn stop_reason_raw(&self) -> String {
+		if self.status == "incomplete"
+			&& let Some(reason) = self
+				.incomplete_details
+				.as_ref()
+				.and_then(|details| details.get("reason"))
+				.and_then(Value::as_str)
+		{
+			return reason.to_string();
+		}
+		self.status.clone()
 	}
 }

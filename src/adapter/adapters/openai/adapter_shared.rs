@@ -1,15 +1,16 @@
 //! This is support implementation of the OpenAI Adapter which can also be called by other OpenAI Adapter Variants
 
+use super::OpenAIModel;
 use super::cache_policy::{
 	OpenAiPromptCachePolicy, OpenAiProtocol, openai_prompt_cache_policy, requires_explicit_cache,
 };
 use super::schema::{OpenAiResponseFormatPlan, response_format_plan, tool_parameters_schema};
 use crate::adapter::adapters::openai::OpenAIAdapter;
-use crate::adapter::adapters::support::get_api_key;
+use crate::adapter::adapters::support::{get_api_key, is_reasoning_detail};
 use crate::adapter::{AdapterDispatcher, AdapterKind, ServiceType, WebRequestData};
 use crate::chat::{
-	BinarySource, CacheControl, ChatOptionsSet, ChatRequest, ChatRole, ContentPart, CustomPart, ImageRequest,
-	ImageResponse, ReasoningEffort, ToolChoice, Usage,
+	BinarySource, CacheControl, ChatOptionsSet, ChatRequest, ChatRole, ContentPart, ImageRequest, ImageResponse,
+	ReasoningEffort, ToolChoice, Usage,
 };
 use crate::resolver::{AuthData, Endpoint};
 use crate::webc::{WebClient, WebResponse};
@@ -20,6 +21,39 @@ use std::sync::Arc;
 use tracing::error;
 use tracing::warn;
 use value_ext::JsonValueExt;
+
+/// Reasoning models answer `temperature`, `top_p` (and, on Chat Completions, `stop`) with an HTTP 400.
+///
+/// - o-series (`o1`, `o3`, `o4-*`) and the original `gpt-5` family always reject them.
+/// - Versioned families (`gpt-5.1`+, `gpt-6*`) default to no reasoning, and accept them
+///   unless a non-`Zero` reasoning effort is requested.
+/// - `gpt-5-chat*` is a non-reasoning model and accepts them.
+///
+/// Only applies to the official OpenAI adapters; other OpenAI-compatible providers are untouched.
+pub(in crate::adapter::adapters) fn openai_rejects_sampling_params(
+	adapter_kind: AdapterKind,
+	model_name: &str,
+	reasoning_effort: Option<&ReasoningEffort>,
+) -> bool {
+	if !matches!(adapter_kind, AdapterKind::OpenAI | AdapterKind::OpenAIResp) {
+		return false;
+	}
+	if model_name.contains("-chat") {
+		return false;
+	}
+	let model = OpenAIModel::from(model_name);
+	match model.family() {
+		Some("o1" | "o3" | "o4") => true,
+		// Original `gpt-5` family (`gpt-5`, `gpt-5-mini`, ...): always reasoning.
+		Some("gpt") if model.version_str() == Some("5") => true,
+		// Versioned `gpt-5.N` / `gpt-6*`: default to no reasoning, so they accept the params
+		// unless a non-`Zero` reasoning effort is requested.
+		Some("gpt") if model.version().is_some_and(|v| v >= 5.0) => {
+			reasoning_effort.is_some_and(|e| !matches!(e, ReasoningEffort::Zero))
+		}
+		_ => false,
+	}
+}
 
 fn insert_openai_reasoning_effort(payload: &mut Value, effort: &ReasoningEffort) -> Result<()> {
 	let keyword = match effort {
@@ -200,16 +234,28 @@ impl OpenAIAdapter {
 			payload.x_insert("stream_options", json!({"include_usage": true}))?;
 		}
 
+		let sampling_rejected =
+			openai_rejects_sampling_params(model.adapter_kind, model_name, reasoning_effort.as_ref());
+
 		if let Some(temperature) = options_set.temperature() {
-			payload.x_insert("temperature", temperature)?;
+			if sampling_rejected {
+				warn!("temperature is not supported by '{model_name}' and was not sent");
+			} else {
+				payload.x_insert("temperature", temperature)?;
+			}
 		}
 
 		if !options_set.stop_sequences().is_empty() {
-			payload.x_insert("stop", options_set.stop_sequences())?;
+			if sampling_rejected {
+				warn!("stop sequences are not supported by '{model_name}' and were not sent");
+			} else {
+				payload.x_insert("stop", options_set.stop_sequences())?;
+			}
 		}
 
-		// GPT-5.x and o-series models require "max_completion_tokens" instead of "max_tokens"
+		// GPT-5.x, GPT-6.x and o-series models require "max_completion_tokens" instead of "max_tokens"
 		let max_tokens_key = if model_name.starts_with("gpt-5")
+			|| model_name.starts_with("gpt-6")
 			|| model_name.starts_with("o1")
 			|| model_name.starts_with("o2")
 			|| model_name.starts_with("o3")
@@ -227,7 +273,11 @@ impl OpenAIAdapter {
 			payload.x_insert(max_tokens_key, max_tokens)?;
 		}
 		if let Some(top_p) = options_set.top_p() {
-			payload.x_insert("top_p", top_p)?;
+			if sampling_rejected {
+				warn!("top_p is not supported by '{model_name}' and was not sent");
+			} else {
+				payload.x_insert("top_p", top_p)?;
+			}
 		}
 		if let Some(seed) = options_set.seed() {
 			// Mistral names it `random_seed` and 422s on an unknown `seed`.
@@ -455,9 +505,13 @@ impl OpenAIAdapter {
 							ContentPart::ThoughtSignature(_) => {}
 							// OpenRouter's reasoning blocks, captured verbatim by the response path,
 							// go back verbatim: a signed or encrypted block cannot be rebuilt from
-							// the plaintext, and the gateway requires the original sequence.
+							// the plaintext, and the gateway requires the original sequence. Blocks
+							// from another adapter stay behind: strict providers refuse the field
+							// (Groq with a 400, Mistral with a 422).
 							ContentPart::Custom(custom) if is_reasoning_detail(&custom) => {
-								reasoning_details.push(custom.data)
+								if custom.adapter_kind().is_none_or(|kind| kind == model_iden.adapter_kind) {
+									reasoning_details.push(custom.data)
+								}
 							}
 							// Other Custom parts are ignored for this logic
 							ContentPart::Custom(_) => {}
@@ -784,10 +838,4 @@ pub(super) fn split_content_chunks(chunks: &[Value]) -> (Option<String>, Option<
 	}
 	let non_empty = |s: String| (!s.is_empty()).then_some(s);
 	(non_empty(text), non_empty(reasoning))
-}
-
-/// Is this `Custom` part one of OpenRouter's `reasoning_details` entries
-/// (`reasoning.text`, `reasoning.encrypted`, `reasoning.summary`, …)?
-fn is_reasoning_detail(custom: &CustomPart) -> bool {
-	custom.typ().is_some_and(|typ| typ.starts_with("reasoning."))
 }

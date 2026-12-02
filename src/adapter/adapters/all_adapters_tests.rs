@@ -1,9 +1,10 @@
-use super::{DeepSeekAdapter, MistralAdapter, OllamaAdapter};
+use super::{DeepSeekAdapter, MistralAdapter, OllamaAdapter, OllamaCloudAdapter};
 use crate::adapter::AdapterDispatcher;
 use crate::adapter::{Adapter, AdapterKind, ServiceType};
 use crate::chat::{
 	ChatMessage, ChatOptions, ChatOptionsSet, ChatRequest, ContentPart, MessageContent, ReasoningEffort,
 };
+use crate::embed::{EmbedOptionsSet, EmbedRequest};
 use crate::resolver::{AuthData, Endpoint};
 use crate::{ModelIden, ServiceTarget};
 use serde_json::Value;
@@ -37,6 +38,241 @@ fn test_api_route_dispatch_preserves_model_and_uses_gateway_endpoint() -> Result
 	}
 	// Unqualified model IDs keep their existing native-provider routing.
 	assert_eq!(AdapterKind::from_model("claude-fable-5-1")?, AdapterKind::Anthropic);
+	Ok(())
+}
+
+#[test]
+fn test_heabsy_dispatch_preserves_model_and_uses_heabsy_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("heabsy::qwen38")?;
+	assert_eq!(kind, AdapterKind::Heabsy);
+	assert_eq!(kind.default_key_env_name(), Some("HEABSY_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "heabsy::qwen38"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target.clone(),
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://api.heabsy.com/v1/chat/completions");
+	assert_eq!(request.payload["model"], "qwen38");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
+	// Heabsy does not expose an embeddings endpoint.
+	let embed_res =
+		AdapterDispatcher::to_embed_request_data(target, EmbedRequest::new("hello"), EmbedOptionsSet::default());
+	assert!(matches!(
+		embed_res,
+		Err(crate::Error::AdapterNotSupported {
+			adapter_kind: AdapterKind::Heabsy,
+			..
+		})
+	));
+	Ok(())
+}
+
+#[test]
+fn test_runcrate_dispatch_preserves_model_and_uses_runcrate_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("runcrate::deepseek-ai/DeepSeek-V4.1-Flash")?;
+	assert_eq!(kind, AdapterKind::Runcrate);
+	assert_eq!(kind.default_key_env_name(), Some("RUNCRATE_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "runcrate::deepseek-ai/DeepSeek-V4.1-Flash"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target.clone(),
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://api.runcrate.ai/v1/chat/completions");
+	assert_eq!(request.payload["model"], "deepseek-ai/DeepSeek-V4.1-Flash");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
+	let embed =
+		AdapterDispatcher::to_embed_request_data(target, EmbedRequest::new("hello"), EmbedOptionsSet::default())?;
+	assert_eq!(embed.url, "https://api.runcrate.ai/v1/embeddings");
+	Ok(())
+}
+
+#[test]
+fn test_cloudgpu_dispatch_preserves_model_and_uses_cloudgpu_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("cloudgpu::deepseek-v4.1-flash")?;
+	assert_eq!(kind, AdapterKind::CloudGpu);
+	assert_eq!(kind.default_key_env_name(), Some("CLOUDGPU_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "cloudgpu::deepseek-v4.1-flash"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target.clone(),
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://cloudgpu.app/v1/chat/completions");
+	assert_eq!(request.payload["model"], "deepseek-v4.1-flash");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
+	// CloudGPU does not expose an embeddings endpoint.
+	let embed_res =
+		AdapterDispatcher::to_embed_request_data(target, EmbedRequest::new("hello"), EmbedOptionsSet::default());
+	assert!(matches!(
+		embed_res,
+		Err(crate::Error::AdapterNotSupported {
+			adapter_kind: AdapterKind::CloudGpu,
+			..
+		})
+	));
+	Ok(())
+}
+
+#[test]
+fn test_cheapaimodel_dispatch_preserves_model_and_uses_cheapaimodel_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("cheapaimodel::deepseek-v4-1-flash")?;
+	assert_eq!(kind, AdapterKind::Cheapaimodel);
+	assert_eq!(kind.default_key_env_name(), Some("CHEAPAIMODEL_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "cheapaimodel::deepseek-v4-1-flash"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target.clone(),
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://api.cheapaimodel.ai/v1/chat/completions");
+	assert_eq!(request.payload["model"], "deepseek-v4-1-flash");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
+	// cheapaimodel does not expose an embeddings endpoint.
+	let embed_res =
+		AdapterDispatcher::to_embed_request_data(target, EmbedRequest::new("hello"), EmbedOptionsSet::default());
+	assert!(matches!(
+		embed_res,
+		Err(crate::Error::AdapterNotSupported {
+			adapter_kind: AdapterKind::Cheapaimodel,
+			..
+		})
+	));
+	Ok(())
+}
+
+#[test]
+fn test_standardcompute_dispatch_preserves_model_and_uses_standardcompute_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("standardcompute::deepseek/deepseek-v4-pro")?;
+	assert_eq!(kind, AdapterKind::StandardCompute);
+	assert_eq!(kind.default_key_env_name(), Some("STANDARDCOMPUTE_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "standardcompute::deepseek/deepseek-v4-pro"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target.clone(),
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://api.stdcmpt.com/v1/chat/completions");
+	assert_eq!(request.payload["model"], "deepseek/deepseek-v4-pro");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
+	// Standard Compute does not expose an embeddings endpoint.
+	let embed_res =
+		AdapterDispatcher::to_embed_request_data(target, EmbedRequest::new("hello"), EmbedOptionsSet::default());
+	assert!(matches!(
+		embed_res,
+		Err(crate::Error::AdapterNotSupported {
+			adapter_kind: AdapterKind::StandardCompute,
+			..
+		})
+	));
+	Ok(())
+}
+
+#[test]
+fn test_uberllm_dispatch_preserves_model_and_uses_uberllm_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("uberllm::deepseek/deepseek-v4-flash")?;
+	assert_eq!(kind, AdapterKind::UberLlm);
+	assert_eq!(kind.default_key_env_name(), Some("UBERLLM_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "uberllm::deepseek/deepseek-v4-flash"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target.clone(),
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://api.uberllm.dev/v1/chat/completions");
+	assert_eq!(request.payload["model"], "deepseek/deepseek-v4-flash");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
+	// UberLLM does not expose an embeddings endpoint.
+	let embed_res =
+		AdapterDispatcher::to_embed_request_data(target, EmbedRequest::new("hello"), EmbedOptionsSet::default());
+	assert!(matches!(
+		embed_res,
+		Err(crate::Error::AdapterNotSupported {
+			adapter_kind: AdapterKind::UberLlm,
+			..
+		})
+	));
+	Ok(())
+}
+
+#[test]
+fn test_llmtr_dispatch_preserves_model_and_uses_llmtr_endpoint() -> Result<()> {
+	let kind = AdapterKind::from_model("llmtr::qwen/qwen3.8-27b-free")?;
+	assert_eq!(kind, AdapterKind::Llmtr);
+	assert_eq!(kind.default_key_env_name(), Some("LLMTR_API_KEY"));
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, "llmtr::qwen/qwen3.8-27b-free"),
+		auth: AuthData::from_single("test-key"),
+		endpoint: AdapterDispatcher::default_endpoint(kind),
+	};
+	let request = AdapterDispatcher::to_web_request_data(
+		target,
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+	assert_eq!(request.url, "https://llmtr.com/v1/chat/completions");
+	assert_eq!(request.payload["model"], "qwen/qwen3.8-27b-free");
+	let has_bearer = request
+		.headers
+		.iter()
+		.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-key");
+	assert!(has_bearer);
 	Ok(())
 }
 
@@ -152,6 +388,30 @@ fn test_ollama_think_enabled_for_budget_effort() -> Result<()> {
 
 	// -- Check
 	assert_eq!(payload["think"], true);
+
+	Ok(())
+}
+
+#[test]
+fn test_ollama_cloud_think_maps_reasoning_effort() -> Result<()> {
+	// -- Setup & Fixtures
+	let chat_options = ChatOptions::default().with_reasoning_effort(ReasoningEffort::High);
+	let options_set = ChatOptionsSet::default().with_chat_options(Some(&chat_options));
+
+	// -- Exec
+	let request = OllamaCloudAdapter::to_web_request_data(
+		ServiceTarget {
+			model: ModelIden::new(AdapterKind::OllamaCloud, "gpt-oss:120b"),
+			auth: AuthData::from_single("test-key"),
+			endpoint: Endpoint::from_static("https://ollama.com/"),
+		},
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		options_set,
+	)?;
+
+	// -- Check
+	assert_eq!(request.payload["think"], "high");
 
 	Ok(())
 }

@@ -65,6 +65,9 @@ impl ContentPart {
 							.collect::<Vec<_>>()
 					})
 					.unwrap_or_default();
+				if let Some(blob) = encrypted_content.as_ref().filter(|blob| !blob.is_empty()) {
+					parts.push(ContentPart::ThoughtSignature(blob.clone()));
+				}
 				parts.push(ContentPart::ReasoningItem(ReasoningItem {
 					id,
 					summary,
@@ -109,6 +112,34 @@ impl ContentPart {
 
 		Ok(parts)
 	}
+}
+
+pub fn extract_resp_reasoning_texts(item_value: &Value) -> Vec<String> {
+	let mut texts = Vec::new();
+	if item_value.x_get_str("type").ok() != Some("reasoning") {
+		return texts;
+	}
+	if let Some(summary) = item_value.get("summary").and_then(Value::as_array) {
+		for entry in summary {
+			if entry.x_get_str("type").ok() == Some("summary_text")
+				&& let Ok(text) = entry.x_get_str("text")
+				&& !text.is_empty()
+			{
+				texts.push(text.to_string());
+			}
+		}
+	}
+	if let Some(content) = item_value.get("content").and_then(Value::as_array) {
+		for entry in content {
+			if entry.x_get_str("type").ok() == Some("reasoning_text")
+				&& let Ok(text) = entry.x_get_str("text")
+				&& !text.is_empty()
+			{
+				texts.push(text.to_string());
+			}
+		}
+	}
+	texts
 }
 
 // region:    --- Support Type

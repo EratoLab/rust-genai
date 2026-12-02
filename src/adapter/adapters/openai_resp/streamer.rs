@@ -1,4 +1,4 @@
-use super::RespResponse;
+use super::{RespResponse, extract_resp_reasoning_texts};
 use crate::adapter::adapters::support::{StreamerCapturedData, StreamerOptions, new_frame_tap};
 use crate::adapter::inter_stream::{InterStreamEnd, InterStreamEvent};
 use crate::chat::{ChatOptionsSet, ReasoningItem, ReasoningSummaryText, StopReason, ToolCall};
@@ -81,6 +81,7 @@ pub struct OpenAIRespStreamer {
 
 	in_progress_tool_calls: BTreeMap<usize, ToolCall>,
 	custom_tool_call_indexes: BTreeSet<usize>,
+	streamed_reasoning_indexes: BTreeSet<usize>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -124,7 +125,7 @@ enum RespStreamEvent {
 	#[serde(rename = "response.reasoning_text.delta")]
 	ReasoningTextDelta {
 		#[serde(default)]
-		_output_index: usize,
+		output_index: usize,
 		#[serde(default)]
 		_content_index: usize,
 		delta: String,
@@ -143,7 +144,7 @@ enum RespStreamEvent {
 	#[serde(rename = "response.reasoning_summary_text.delta")]
 	ReasoningSummaryTextDelta {
 		#[serde(default)]
-		_output_index: usize,
+		output_index: usize,
 		#[serde(default)]
 		_summary_index: usize,
 		delta: String,
@@ -190,12 +191,105 @@ impl OpenAIRespStreamer {
 			captured_data: Default::default(),
 			in_progress_tool_calls: BTreeMap::new(),
 			custom_tool_call_indexes: BTreeSet::new(),
+			streamed_reasoning_indexes: BTreeSet::new(),
 		}
 	}
 
 	/// Clones the frame tap (if any), so `ChatStream` can fire the terminal sink hooks.
 	pub fn frame_tap(&self) -> Option<crate::webc::FrameTap> {
 		self.inner.frame_tap()
+	}
+
+	/// Moves the tool calls streamed so far into `captured_data` (when capturing them),
+	/// parsing function call arguments that are JSON. Falls back to the function calls
+	/// listed in the terminal response's `output` when none were streamed.
+	fn capture_tool_calls(&mut self, output: &[Value]) {
+		let mut tool_calls = Vec::new();
+		for (index, mut tc) in std::mem::take(&mut self.in_progress_tool_calls) {
+			// Parse arguments if they are strings
+			if !self.custom_tool_call_indexes.contains(&index)
+				&& let Some(args_str) = tc.fn_arguments.as_str()
+				&& let Ok(args_val) = serde_json::from_str(args_str)
+			{
+				tc.fn_arguments = args_val;
+			}
+			tool_calls.push(tc);
+		}
+
+		// Fallback: if no tool calls were captured incrementally
+		// (e.g., the server sent only the terminal response without
+		// preceding OutputItemAdded / FunctionCallArgumentsDelta
+		// events), extract them from the response.output payload.
+		if tool_calls.is_empty() {
+			for item in output {
+				let item_type = item.x_get_str("type").ok();
+				if matches!(item_type, Some("function_call" | "custom_tool_call")) {
+					let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
+					let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
+					let args_str = if item_type == Some("custom_tool_call") {
+						item.x_get_str("input").unwrap_or_default()
+					} else {
+						item.x_get_str("arguments").unwrap_or_default()
+					};
+					let fn_arguments = if item_type == Some("custom_tool_call") {
+						Value::String(args_str.to_string())
+					} else {
+						serde_json::from_str(args_str).unwrap_or_else(|_| Value::String(args_str.to_string()))
+					};
+
+					tool_calls.push(ToolCall {
+						call_id,
+						fn_name,
+						fn_arguments,
+						thought_signatures: None,
+					});
+				}
+			}
+		}
+
+		if self.options.capture_tool_calls && !tool_calls.is_empty() {
+			self.captured_data.tool_calls = Some(tool_calls);
+		}
+	}
+
+	/// Fallback extraction of encrypted reasoning blobs (`thought_signatures`) and
+	/// reasoning summary/content text from the terminal response's `output` items
+	/// when they were not already captured from incremental stream events.
+	fn capture_reasoning_output(&mut self, output: &[Value]) {
+		// Extract provider-native reasoning items for stateless Responses API replay.
+		if self.options.capture_reasoning_content || self.options.capture_encrypted_reasoning_content {
+			let mut reasoning_items = output.iter().filter_map(reasoning_item_from_value).collect::<Vec<_>>();
+			let thought_sigs = if self.options.capture_encrypted_reasoning_content {
+				reasoning_items
+					.iter()
+					.filter_map(|item| item.encrypted_content.clone())
+					.collect::<Vec<_>>()
+			} else {
+				for item in &mut reasoning_items {
+					item.encrypted_content = None;
+				}
+				Vec::new()
+			};
+			if !reasoning_items.is_empty() {
+				self.captured_data.reasoning_items = Some(reasoning_items);
+			}
+			if !thought_sigs.is_empty() {
+				self.captured_data.thought_signatures = Some(thought_sigs);
+			}
+		}
+
+		if !self.options.capture_reasoning_content {
+			return;
+		}
+		if self.captured_data.reasoning_content.is_none() {
+			let mut reasoning_parts: Vec<String> = Vec::new();
+			for item in output {
+				reasoning_parts.extend(extract_resp_reasoning_texts(item));
+			}
+			if !reasoning_parts.is_empty() {
+				self.captured_data.reasoning_content = Some(reasoning_parts.join("\n"));
+			}
+		}
 	}
 }
 
@@ -232,18 +326,11 @@ impl futures::Stream for OpenAIRespStreamer {
 						RespStreamEvent::OutputItemAdded { output_index, item } => {
 							let item_type = item.x_get_str("type").ok();
 							if matches!(item_type, Some("function_call" | "custom_tool_call")) {
-								let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
-								let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
 								if item_type == Some("custom_tool_call") {
 									self.custom_tool_call_indexes.insert(output_index);
 								}
 
-								let tool_call = ToolCall {
-									call_id,
-									fn_name,
-									fn_arguments: Value::String(String::new()),
-									thought_signatures: None,
-								};
+								let tool_call = tool_call_from_item(&item, String::new());
 
 								self.in_progress_tool_calls.insert(output_index, tool_call);
 							}
@@ -251,6 +338,7 @@ impl futures::Stream for OpenAIRespStreamer {
 						}
 
 						RespStreamEvent::OutputItemDone { output_index, item } => {
+							let item_type = item.x_get_str("type").ok();
 							// Capture native reasoning even when response.completed omits output.
 							if (self.options.capture_reasoning_content
 								|| self.options.capture_encrypted_reasoning_content)
@@ -267,20 +355,40 @@ impl futures::Stream for OpenAIRespStreamer {
 								}
 								self.captured_data.reasoning_items.get_or_insert_with(Vec::new).push(reasoning);
 							}
-							if item.x_get_str("type").ok() == Some("custom_tool_call") {
-								let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
-								let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
+							if self.options.capture_reasoning_content && item_type == Some("reasoning") {
+								if !self.streamed_reasoning_indexes.contains(&output_index) {
+									let texts = extract_resp_reasoning_texts(&item);
+									if !texts.is_empty() {
+										self.streamed_reasoning_indexes.insert(output_index);
+										let joined = texts.join("\n");
+										match self.captured_data.reasoning_content {
+											Some(ref mut existing) if !existing.is_empty() => {
+												existing.push('\n');
+												existing.push_str(&joined);
+											}
+											_ => self.captured_data.reasoning_content = Some(joined),
+										}
+									}
+								}
+							}
+							// For a function_call, the complete arguments live on `done`. `arguments.delta`
+							// may be truncated or arrive before `output_item.added`; a non-empty `arguments` on `done` wins.
+							if item_type == Some("function_call")
+								&& let Ok(arguments) = item.x_get_str("arguments")
+								&& !arguments.is_empty()
+							{
+								if let Some(tool_call) = self.in_progress_tool_calls.get_mut(&output_index) {
+									tool_call.fn_arguments = Value::String(arguments.to_string());
+								} else {
+									self.in_progress_tool_calls
+										.insert(output_index, tool_call_from_item(&item, arguments.to_string()));
+								}
+							}
+							if item_type == Some("custom_tool_call") {
 								let input = item.x_get_str("input").unwrap_or_default().to_string();
 								self.custom_tool_call_indexes.insert(output_index);
-								self.in_progress_tool_calls.insert(
-									output_index,
-									ToolCall {
-										call_id,
-										fn_name,
-										fn_arguments: Value::String(input),
-										thought_signatures: None,
-									},
-								);
+								self.in_progress_tool_calls
+									.insert(output_index, tool_call_from_item(&item, input));
 							}
 							continue;
 						}
@@ -292,30 +400,30 @@ impl futures::Stream for OpenAIRespStreamer {
 
 						RespStreamEvent::OutputTextDelta { delta, .. } => {
 							if self.options.capture_content {
-								match self.captured_data.content {
-									Some(ref mut c) => c.push_str(&delta),
-									None => self.captured_data.content = Some(delta.clone()),
-								}
+								self.captured_data.content.get_or_insert_with(String::new).push_str(&delta);
 							}
 							return Poll::Ready(Some(Ok(InterStreamEvent::Chunk(delta))));
 						}
 
-						RespStreamEvent::ReasoningTextDelta { delta, .. } => {
+						RespStreamEvent::ReasoningTextDelta {
+							output_index, delta, ..
+						} => {
+							self.streamed_reasoning_indexes.insert(output_index);
 							if self.options.capture_reasoning_content {
-								match self.captured_data.reasoning_content {
-									Some(ref mut c) => c.push_str(&delta),
-									None => self.captured_data.reasoning_content = Some(delta.clone()),
-								}
+								self.captured_data
+									.reasoning_content
+									.get_or_insert_with(String::new)
+									.push_str(&delta);
 							}
 							return Poll::Ready(Some(Ok(InterStreamEvent::ReasoningChunk(delta))));
 						}
 
-						RespStreamEvent::ReasoningSummaryTextDelta { delta, .. } => {
+						RespStreamEvent::ReasoningSummaryTextDelta {
+							output_index, delta, ..
+						} => {
+							self.streamed_reasoning_indexes.insert(output_index);
 							if self.options.capture_reasoning_content {
-								match self.captured_data.reasoning_content {
-									Some(ref mut c) => c.push_str(&delta),
-									None => self.captured_data.reasoning_content = Some(delta.clone()),
-								}
+								self.captured_data.reasoning_content.get_or_insert_default().push_str(&delta);
 							}
 							return Poll::Ready(Some(Ok(InterStreamEvent::ReasoningChunk(delta))));
 						}
@@ -345,84 +453,14 @@ impl futures::Stream for OpenAIRespStreamer {
 
 						RespStreamEvent::ResponseCompleted { response } => {
 							self.done = true;
-							self.captured_data.stop_reason = Some(response.status.clone());
+							self.captured_data.stop_reason = Some(response.stop_reason_raw());
 
 							if self.options.capture_usage {
 								self.captured_data.usage = response.usage.map(Into::into);
 							}
 
-							let mut tool_calls = Vec::new();
-							for (index, mut tc) in std::mem::take(&mut self.in_progress_tool_calls) {
-								// Parse arguments if they are strings
-								if !self.custom_tool_call_indexes.contains(&index)
-									&& let Some(args_str) = tc.fn_arguments.as_str()
-									&& let Ok(args_val) = serde_json::from_str(args_str)
-								{
-									tc.fn_arguments = args_val;
-								}
-								tool_calls.push(tc);
-							}
-
-							// Fallback: if no tool calls were captured incrementally
-							// (e.g., the server sent only response.completed without
-							// preceding OutputItemAdded / FunctionCallArgumentsDelta
-							// events), extract them from the response.output payload.
-							if tool_calls.is_empty() {
-								for item in &response.output {
-									let item_type = item.x_get_str("type").ok();
-									if matches!(item_type, Some("function_call" | "custom_tool_call")) {
-										let call_id = item.x_get_str("call_id").unwrap_or_default().to_string();
-										let fn_name = item.x_get_str("name").unwrap_or_default().to_string();
-										let args_str = if item_type == Some("custom_tool_call") {
-											item.x_get_str("input").unwrap_or_default()
-										} else {
-											item.x_get_str("arguments").unwrap_or_default()
-										};
-										let fn_arguments = if item_type == Some("custom_tool_call") {
-											Value::String(args_str.to_string())
-										} else {
-											serde_json::from_str(args_str)
-												.unwrap_or_else(|_| Value::String(args_str.to_string()))
-										};
-
-										tool_calls.push(ToolCall {
-											call_id,
-											fn_name,
-											fn_arguments,
-											thought_signatures: None,
-										});
-									}
-								}
-							}
-
-							if self.options.capture_tool_calls && !tool_calls.is_empty() {
-								self.captured_data.tool_calls = Some(tool_calls.clone());
-							}
-
-							// Extract provider-native reasoning items for stateless Responses API replay.
-							if self.options.capture_reasoning_content
-								|| self.options.capture_encrypted_reasoning_content
-							{
-								let mut reasoning_items =
-									response.output.iter().filter_map(reasoning_item_from_value).collect::<Vec<_>>();
-								let thought_sigs = if self.options.capture_encrypted_reasoning_content {
-									reasoning_items
-										.iter()
-										.filter_map(|item| item.encrypted_content.clone())
-										.collect::<Vec<_>>()
-								} else {
-									for item in &mut reasoning_items {
-										item.encrypted_content = None;
-									}
-									Vec::new()
-								};
-								if !reasoning_items.is_empty() {
-									self.captured_data.reasoning_items = Some(reasoning_items);
-								}
-								if !thought_sigs.is_empty() {
-									self.captured_data.thought_signatures = Some(thought_sigs);
-								}
-							}
+							self.capture_tool_calls(&response.output);
+							self.capture_reasoning_output(&response.output);
 
 							let inter_stream_end = InterStreamEnd {
 								captured_usage: self.captured_data.usage.take(),
@@ -455,9 +493,12 @@ impl futures::Stream for OpenAIRespStreamer {
 
 						RespStreamEvent::ResponseIncomplete { response } => {
 							self.done = true;
-							self.captured_data.stop_reason = Some(response.status.clone());
-							// For incomplete, we might still want to return what we have?
-							// But for now, let's treat it as a successful end but with whatever we captured.
+							self.captured_data.stop_reason = Some(response.stop_reason_raw());
+							// A response cut short (e.g., by `max_output_tokens`) keeps the tool
+							// calls it streamed, a truncated call with its arguments as far as
+							// they got (left as a string when they do not parse).
+							self.capture_tool_calls(&response.output);
+							self.capture_reasoning_output(&response.output);
 							let resp_id = response.id.clone();
 							let inter_stream_end = InterStreamEnd {
 								captured_usage: response.usage.map(Into::into),
@@ -466,7 +507,7 @@ impl futures::Stream for OpenAIRespStreamer {
 								captured_reasoning_content: self.captured_data.reasoning_content.take(),
 								captured_reasoning_items: self.captured_data.reasoning_items.take(),
 								captured_tool_calls: self.captured_data.tool_calls.take(),
-								captured_thought_signatures: None,
+								captured_thought_signatures: self.captured_data.thought_signatures.take(),
 								captured_thought_blocks: None,
 								captured_response_id: Some(resp_id),
 							};
@@ -512,7 +553,7 @@ impl futures::Stream for OpenAIRespStreamer {
 							captured_reasoning_content: self.captured_data.reasoning_content.take(),
 							captured_reasoning_items: None,
 							captured_tool_calls: self.captured_data.tool_calls.take(),
-							captured_thought_signatures: None,
+							captured_thought_signatures: self.captured_data.thought_signatures.take(),
 							captured_thought_blocks: None,
 							captured_response_id: None,
 						};
@@ -526,6 +567,19 @@ impl futures::Stream for OpenAIRespStreamer {
 		Poll::Pending
 	}
 }
+
+// region:    --- Support
+
+fn tool_call_from_item(item: &Value, arguments: String) -> ToolCall {
+	ToolCall {
+		call_id: item.x_get_str("call_id").unwrap_or_default().to_string(),
+		fn_name: item.x_get_str("name").unwrap_or_default().to_string(),
+		fn_arguments: Value::String(arguments),
+		thought_signatures: None,
+	}
+}
+
+// endregion: --- Support
 
 #[cfg(test)]
 mod tests {
@@ -550,6 +604,34 @@ mod tests {
 			event,
 			RespStreamEvent::CustomToolCallInputDelta { output_index: 3, delta }
 				if delta == "*** Begin Patch\n"
+		));
+		Ok(())
+	}
+
+	#[test]
+	fn incomplete_event_carries_the_reason_the_response_was_cut_short() -> Result<()> {
+		// -- Setup & Fixtures
+		let json_val = serde_json::json!({
+			"type": "response.incomplete",
+			"response": {
+				"id": "resp_1",
+				"status": "incomplete",
+				"incomplete_details": {"reason": "content_filter"},
+				"model": "gpt-5",
+				"output": []
+			}
+		});
+
+		// -- Exec
+		let event: RespStreamEvent = serde_json::from_value(json_val)?;
+
+		// -- Check
+		let RespStreamEvent::ResponseIncomplete { response } = event else {
+			panic!("should be a response.incomplete event");
+		};
+		assert!(matches!(
+			StopReason::from(response.stop_reason_raw()),
+			StopReason::ContentFilter(_)
 		));
 		Ok(())
 	}
